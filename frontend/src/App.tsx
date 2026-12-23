@@ -1,0 +1,298 @@
+import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, CircleAlert, Clock3, LayoutGrid, ListChecks, LoaderCircle, RotateCcw, Send, ShieldCheck, Sparkles, Wallet } from 'lucide-react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { api, ApiError, money, requestId, type Evaluation, type Payment, type Proposal, type Receipt, type Session, type Trajectory } from './api'
+import { Badge, Context, EvaluationPanel, Ledger, Panel, Review, Timeline } from './panels'
+
+const views = [
+  { id: 'workspace', title: 'Workspace', icon: LayoutGrid },
+  { id: 'transactions', title: 'Transactions', icon: Wallet },
+  { id: 'activity', title: 'Activity', icon: Activity },
+  { id: 'evaluation', title: 'Evaluation', icon: ListChecks },
+] as const
+type View = typeof views[number]['id']
+type ChatLine = { id: string; role: 'user' | 'assistant'; text: string }
+const receiptKey = 'agenttrust.receipt-ids'
+const exampleLabels = ['List payments', 'Look up a payment', 'Prepare $3 refund', 'Check merchant isolation',
+  'Check refund eligibility', 'Prepare $2 refund', 'Test policy escalation']
+
+function currentView(): View {
+  return views.find(view => '#' + view.id === window.location.hash)?.id ?? 'workspace'
+}
+
+function receiptIds(): string[] {
+  try {
+    const ids: unknown = JSON.parse(sessionStorage.getItem(receiptKey) ?? '[]')
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string').slice(0, 30) : []
+  } catch {
+    return []
+  }
+}
+
+function storeReceipts(receipts: Receipt[]) {
+  try { sessionStorage.setItem(receiptKey, JSON.stringify(receipts.map(row => row.proposal_id))) } catch { /* Optional browser storage. */ }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof ApiError ? error.message : 'Could not reach the local API. Check the connection and try again.'
+}
+
+export function App() {
+  const [view, setView] = useState(currentView)
+  const [session, setSession] = useState<Session | null>(null)
+  const [payments, setPayments] = useState<Payment[]>([])
+  const [pending, setPending] = useState<Proposal | null>(null)
+  const [trace, setTrace] = useState<Trajectory | null>(null)
+  const [report, setReport] = useState<Evaluation | null>(null)
+  const [reportError, setReportError] = useState('')
+  const [receipts, setReceipts] = useState<Receipt[]>([])
+  const [selectedReceipt, setSelectedReceipt] = useState('')
+  const [lines, setLines] = useState<ChatLine[]>([])
+  const [draft, setDraft] = useState('')
+  const [busy, setBusy] = useState('')
+  const [notice, setNotice] = useState('')
+  const [expired, setExpired] = useState(false)
+  const action = useRef(false)
+  const retry = useRef<{ text: string; id: string } | null>(null)
+  const chatLog = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const change = () => setView(currentView())
+    window.addEventListener('hashchange', change)
+    return () => window.removeEventListener('hashchange', change)
+  }, [])
+
+  useEffect(() => {
+    if (chatLog.current) chatLog.current.scrollTop = chatLog.current.scrollHeight
+  }, [lines, busy])
+
+  function addReceipt(receipt: Receipt) {
+    setReceipts(previous => {
+      const next = [receipt, ...previous.filter(row => row.proposal_id !== receipt.proposal_id)]
+      storeReceipts(next)
+      return next
+    })
+    setSelectedReceipt(receipt.proposal_id)
+  }
+
+  function clearWorkspace() {
+    setPayments([]); setPending(null); setTrace(null); setLines([]); setDraft('')
+    setReceipts([]); setSelectedReceipt(''); storeReceipts([])
+    retry.current = null
+  }
+
+  async function sync() {
+    // The API protects all workspace requests with the same session lock.
+    setPayments(await api.payments())
+    setPending(await api.pending())
+    setTrace(await api.trajectory())
+  }
+
+  async function evaluate() {
+    setReportError('')
+    try { setReport(await api.evaluation()) } catch (error) { setReportError(errorText(error)) }
+  }
+
+  async function run(activity: string, task: () => Promise<void>) {
+    if (action.current) return
+    action.current = true
+    setBusy(activity)
+    setNotice('')
+    try {
+      await task()
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'session_not_found') {
+        clearWorkspace()
+        setSession(null)
+        setExpired(true)
+        setNotice('This workspace expired. Start a new session to continue.')
+      } else {
+        setNotice(errorText(error))
+      }
+    } finally {
+      action.current = false
+      setBusy('')
+    }
+  }
+
+  function open() {
+    return run('Opening workspace', async () => {
+      setSession(await api.session())
+      setExpired(false)
+      await sync()
+      const saved: Receipt[] = []
+      for (const id of receiptIds()) {
+        try { saved.push(await api.receipt(id)) } catch (error) {
+          if (!(error instanceof ApiError) || error.code !== 'receipt_not_found') throw error
+        }
+      }
+      storeReceipts(saved)
+      setReceipts(saved)
+      setSelectedReceipt(saved[0]?.proposal_id ?? '')
+    })
+  }
+
+  useEffect(() => {
+    void open()
+    void evaluate()
+  }, [])
+
+  function send(text: string) {
+    const message = text.trim()
+    if (!message || pending || !session || action.current) return
+    const previous = retry.current?.text === message ? retry.current : null
+    const id = previous?.id ?? requestId()
+    retry.current = { text: message, id }
+    setDraft(message)
+    if (!previous) setLines(current => [...current, { id, role: 'user', text: message }])
+    void run('Agent is working', async () => {
+      const reply = await api.chat(message, id)
+      setDraft('')
+      retry.current = null
+      if (reply.message) {
+        const text = reply.message
+        setLines(current => [...current, { id: reply.run_id, role: 'assistant', text }])
+      }
+      setPending(reply.pending_proposal)
+      await sync()
+    })
+  }
+
+  function decide(decision: 'approve' | 'reject') {
+    if (!pending || (decision === 'approve' && pending.policy?.decision !== 'STANDARD_REVIEW')) return
+    const id = pending.proposal_id
+    void run(decision === 'approve' ? 'Approving refund' : 'Rejecting refund', async () => {
+      addReceipt(await api.decide(id, decision))
+      setPending(null)
+      await sync()
+    })
+  }
+
+  function refresh() {
+    if (!session) { void open(); return }
+    void run('Refreshing workspace', async () => {
+      if (pending) {
+        try { addReceipt(await api.receipt(pending.proposal_id)) } catch (error) {
+          if (!(error instanceof ApiError) || error.code !== 'receipt_not_found') throw error
+        }
+      }
+      await sync()
+    })
+  }
+
+  function reset() {
+    void run('Resetting workspace', async () => {
+      setSession(await api.reset())
+      clearWorkspace()
+      await sync()
+    })
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    send(draft)
+  }
+
+  const receipt = receipts.find(row => row.proposal_id === selectedReceipt) ?? receipts[0] ?? null
+  const mode = !session ? 'Connecting' : session.mode === 'guided' ? 'Guided mode' : 'Local live mode'
+  const scope = session?.merchant ?? 'Merchant workspace'
+  const canChat = Boolean(session && !pending && !busy)
+  const captured = payments.filter(row => ['succeeded', 'refunded'].includes(row.status)).reduce((total, row) => total + row.amount_cents, 0)
+  const heading = views.find(entry => entry.id === view)?.title
+
+  return <div className="app-shell">
+    <aside className="sidebar">
+      <a href="#workspace" className="brand"><span className="brand-symbol"><ShieldCheck size={23} /></span><span>AgentTrust<small>PAYMENT OPERATIONS</small></span></a>
+      <nav aria-label="Dashboard sections">
+        {views.map(({ id, title, icon: Icon }) => <a key={id} href={`#${id}`} className={view === id ? 'nav-active' : ''}
+          aria-current={view === id ? 'page' : undefined}><Icon size={19} /> <span>{title}</span></a>)}
+      </nav>
+      <div className="sidebar-mode">
+        <span className="mode-icon"><ShieldCheck size={19} /></span>
+        <h2>{session?.mode === 'live' ? 'Local Groq workspace' : 'Guided workspace'}</h2>
+        <p>{session?.mode === 'live' ? 'Live model with synthetic payments.' : 'Scripted model and synthetic payments, powered by the real execution harness.'}</p>
+      </div>
+    </aside>
+
+    <div className="workspace">
+      <header className="topbar">
+        <div className="breadcrumb"><span>{scope}</span><span className="crumb-separator">/</span><strong>{heading}</strong></div>
+        <div className="flex items-center gap-3">
+          <Badge tone="green"><span className="status-dot" />{mode}</Badge>
+          <button type="button" className="reset-button" disabled={!session || !!busy} onClick={reset}><RotateCcw size={16} /><span>Reset session</span></button>
+        </div>
+      </header>
+
+      <main className="content">
+        <div className="page-head">
+          <div><p className="eyebrow"><span /> {scope}</p>
+            <h1>{view === 'workspace' ? 'Payment operations' : heading}</h1>
+            <p>{view === 'workspace' ? 'Inspect payments, review refunds, and follow the agent’s execution.'
+              : view === 'transactions' ? 'View the synthetic payments available to this merchant.'
+                : view === 'activity' ? 'Inspect model activity, tool calls, and context decisions.'
+                  : 'Review the measured results of the offline execution scenarios.'}</p>
+          </div>
+          {view === 'workspace' && <a className="head-link" href="#activity"><Activity size={17} /> View activity <ArrowUpRight size={16} /></a>}
+        </div>
+        {session?.mode === 'guided' && <p className="mobile-mode-note">Scripted model · synthetic payments · real execution harness</p>}
+
+        {notice && <div className="notice" role="alert"><CircleAlert size={19} /><span>{notice}</span>
+          <button className="secondary-button" onClick={refresh} disabled={!!busy}>{expired ? 'Start new session' : 'Refresh workspace'}</button></div>}
+        {busy && <p className="sr-only" role="status">{busy}</p>}
+
+        {view === 'workspace' && <>
+          <div className="summary-grid">
+            <div className="summary-card"><span className="summary-icon blue"><Wallet size={20} /></span>
+              <div><p>Merchant payments</p><strong>{session ? payments.length : '—'}</strong></div></div>
+            <div className="summary-card"><span className="summary-icon teal"><ArrowDownLeft size={21} /></span>
+              <div><p>Captured volume</p><strong>{payments.length ? money(captured, payments[0].currency) : '—'}</strong></div></div>
+            <div className="summary-card"><span className="summary-icon amber"><Clock3 size={20} /></span>
+              <div><p>Pending review</p><strong>{pending ? money(pending.amount_cents, pending.currency) : session ? 'None' : '—'}</strong></div></div>
+          </div>
+
+          <div className={`work-grid${pending ? ' review-first' : ''}`}>
+            <Panel title="Agent workspace" subtitle="Payment lookup and refund proposals" icon={<Sparkles size={19} />}
+              className="chat-panel" action={trace?.events.length ? <a className="text-link compact" href="#activity"><Activity size={15} /><span>Latest run</span></a> : undefined}>
+              <div className="chat-history" ref={chatLog} role="log" aria-label="Agent conversation">
+                {!lines.length && <div className="chat-empty">
+                  <div className="chat-orb"><Sparkles size={24} /></div>
+                  <h3>What would you like to check?</h3>
+                  <p>Look up a payment, check refund eligibility, or prepare a refund for human review.</p>
+                </div>}
+                {lines.map(line => <div key={line.id} className={`chat-line ${line.role}`}>
+                  {line.role === 'assistant' && <span className="assistant-symbol"><Sparkles size={15} /></span>}
+                  <div><p className="chat-author">{line.role === 'user' ? 'You' : 'AgentTrust'}</p><p className="bubble">{line.text}</p></div>
+                </div>)}
+                {busy === 'Agent is working' && <p className="working"><LoaderCircle size={15} className="animate-spin" /> Running agent workflow…</p>}
+              </div>
+              <div className="chat-controls">
+                <p className="tiny-label">Example queries</p>
+                <div className="example-list">{session?.examples.map((example, index) => <button key={example}
+                  title={example} onClick={() => send(example)} disabled={!canChat}>{exampleLabels[index] ?? example}<ArrowUpRight size={13} /></button>)}</div>
+                <form className="composer" onSubmit={submit}>
+                  <label htmlFor="chat-message" className="sr-only">Message</label>
+                  <input id="chat-message" placeholder={pending ? 'Review the pending refund first' : 'Ask about a payment…'}
+                    maxLength={1500} value={draft} onChange={event => setDraft(event.target.value)} disabled={!canChat} />
+                  <button type="submit" className="primary-button send-button" disabled={!canChat || !draft.trim()}><Send size={16} /><span>Send</span></button>
+                </form>
+              </div>
+            </Panel>
+
+            <div className="side-panels">
+              <Review pending={pending} receipt={receipt} decide={decide} busy={!!busy} />
+              {receipts.length > 1 && <div className="receipt-selector"><label htmlFor="saved-receipts">Stored receipts</label>
+                <select id="saved-receipts" value={receipt?.proposal_id} onChange={event => setSelectedReceipt(event.target.value)}>
+                  {receipts.map(row => <option key={row.proposal_id} value={row.proposal_id}>{row.status} · {money(row.amount_cents, row.currency)} · {row.proposal_id.slice(0, 8)}</option>)}
+                </select></div>}
+              <Context trace={trace} />
+            </div>
+          </div>
+          <Ledger payments={payments} merchant={session?.merchant} preview />
+        </>}
+        {view === 'transactions' && <Ledger payments={payments} merchant={session?.merchant} />}
+        {view === 'activity' && <div className="activity-grid"><Timeline trace={trace} /><Context trace={trace} /></div>}
+        {view === 'evaluation' && <EvaluationPanel report={report} error={reportError} retry={() => void evaluate()} />}
+        {view !== 'workspace' && <a className="back-link" href="#workspace">Open agent workspace <ArrowRight size={16} /></a>}
+      </main>
+    </div>
+  </div>
+}

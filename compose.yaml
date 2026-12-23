@@ -1,0 +1,27 @@
+name: agenttrust
+services:
+  demo:
+    build: .
+    image: agenttrust:react-guided
+    environment:
+      AGENTTRUST_MODE: guided
+      AGENTTRUST_BROWSER_HOST: ${AGENTTRUST_BROWSER_HOST:-127.0.0.1}
+      AGENTTRUST_PORT: "${AGENTTRUST_PORT:-8502}"
+    ports:
+      - "${AGENTTRUST_BIND:-127.0.0.1}:${AGENTTRUST_PORT:-8502}:8501"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
