@@ -114,15 +114,20 @@ class WebSession:
 
     async def act(
         self, mode: str, *, prompt: str | None = None, decision: HumanRefundDecision | None = None,
+        public_model=None, public_key: str = "", model_error_message=None,
     ) -> None:
-        model, api_key, sandbox = web_configuration(mode, sandbox_reads=self.sandbox_reads)
+        if public_model is not None:
+            model, api_key, sandbox = public_model, public_key, None
+        else:
+            model, api_key, sandbox = web_configuration(mode, sandbox_reads=self.sandbox_reads)
         async with open_payment_server(self.database, thread_id=self.thread_id, sandbox=sandbox) as (session, tools):
             async with open_conversation(
                 self.checkpoints, self.database, DEMO_MERCHANT, self.thread_id, resume=self.registered,
             ) as saver:
                 self.registered = True
                 graph = build_agent(model, session, tools, lambda _: None, checkpointer=saver,
-                                    database=self.database, api_key=api_key, trace=self.trace)
+                                    database=self.database, api_key=api_key, trace=self.trace,
+                                    model_error_message=model_error_message)
                 review = await restore_review(graph, self.database, DEMO_MERCHANT, self.thread_id)
                 self.state = (await graph.aget_state({"configurable": {"thread_id": self.thread_id}})).values
                 if review and (review.status != "PENDING" or (decision and decision.proposal == review.proposal)):

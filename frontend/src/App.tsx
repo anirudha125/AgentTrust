@@ -10,7 +10,8 @@ const views = [
   { id: 'evaluation', title: 'Evaluation', icon: ListChecks },
 ] as const
 type View = typeof views[number]['id']
-type ChatLine = { id: string; role: 'user' | 'assistant'; text: string }
+type ChatLine = { id: string; role: 'user' | 'assistant'; text: string; mode?: Session['mode'] }
+const modeName = { guided: 'Guided Demo Mode', live: 'Local Live AI Mode', public_live: 'Live AI Mode' }
 const receiptKey = 'agenttrust.receipt-ids'
 const exampleLabels = ['List payments', 'Look up a payment', 'Prepare $3 refund', 'Check merchant isolation',
   'Check refund eligibility', 'Prepare $2 refund', 'Test policy escalation']
@@ -82,6 +83,7 @@ export function App() {
 
   async function sync() {
     // The API protects all workspace requests with the same session lock.
+    setSession(await api.sessionStatus())
     setPayments(await api.payments())
     setPending(await api.pending())
     setTrace(await api.trajectory())
@@ -105,6 +107,9 @@ export function App() {
         setSession(null)
         setExpired(true)
         setNotice('This workspace expired. Start a new session to continue.')
+      } else if (error instanceof ApiError && error.code === 'mode_changed') {
+        try { setSession(await api.sessionStatus()) } catch { /* The notice offers a manual refresh. */ }
+        setNotice(error.message)
       } else {
         setNotice(errorText(error))
       }
@@ -145,12 +150,12 @@ export function App() {
     setDraft(message)
     if (!previous) setLines(current => [...current, { id, role: 'user', text: message }])
     void run('Agent is working', async () => {
-      const reply = await api.chat(message, id)
+      const reply = await api.chat(message, id, session.mode)
       setDraft('')
       retry.current = null
       if (reply.message) {
         const text = reply.message
-        setLines(current => [...current, { id: reply.run_id, role: 'assistant', text }])
+        setLines(current => [...current, { id: reply.run_id, role: 'assistant', text, mode: reply.mode }])
       }
       setPending(reply.pending_proposal)
       await sync()
@@ -187,15 +192,24 @@ export function App() {
     })
   }
 
+  function switchToGuided() {
+    void run('Switching mode', async () => {
+      setSession(await api.useGuided())
+      retry.current = null
+      setNotice('Switched to Guided Demo Mode. Choose an example query for a scripted response.')
+    })
+  }
+
   function submit(event: FormEvent) {
     event.preventDefault()
     send(draft)
   }
 
   const receipt = receipts.find(row => row.proposal_id === selectedReceipt) ?? receipts[0] ?? null
-  const mode = !session ? 'Connecting' : session.mode === 'guided' ? 'Guided mode' : 'Local live mode'
+  const mode = session ? modeName[session.mode] : 'Connecting'
   const scope = session?.merchant ?? 'Merchant workspace'
-  const canChat = Boolean(session && !pending && !busy)
+  const canChat = Boolean(session && !pending && !busy &&
+    (session.mode !== 'public_live' || session.remaining_live_requests !== 0))
   const captured = payments.filter(row => ['succeeded', 'refunded'].includes(row.status)).reduce((total, row) => total + row.amount_cents, 0)
   const heading = views.find(entry => entry.id === view)?.title
 
@@ -208,8 +222,8 @@ export function App() {
       </nav>
       <div className="sidebar-mode">
         <span className="mode-icon"><ShieldCheck size={19} /></span>
-        <h2>{session?.mode === 'live' ? 'Local Groq workspace' : 'Guided workspace'}</h2>
-        <p>{session?.mode === 'live' ? 'Live model with synthetic payments.' : 'Scripted model and synthetic payments, powered by the real execution harness.'}</p>
+        <h2>{session && session.mode !== 'guided' ? 'Live Groq workspace' : 'Guided workspace'}</h2>
+        <p>{session && session.mode !== 'guided' ? 'Live model with synthetic payments.' : 'Scripted model and synthetic payments, powered by the real execution harness.'}</p>
       </div>
     </aside>
 
@@ -234,6 +248,14 @@ export function App() {
           {view === 'workspace' && <a className="head-link" href="#activity"><Activity size={17} /> View activity <ArrowUpRight size={16} /></a>}
         </div>
         {session?.mode === 'guided' && <p className="mobile-mode-note">Scripted model · synthetic payments · real execution harness</p>}
+        <p className="mb-2 text-sm">Use synthetic examples only. Do not submit real payment details or personal information.</p>
+        {session?.live_paused && <p role="status">Live inference is paused. This workspace uses scripted examples.</p>}
+        {session?.mode === 'public_live' && <div className="mb-3 flex flex-wrap items-center gap-3">
+          <p role="status">Remaining live provider requests: {session.remaining_live_requests ?? 'Unavailable'}</p>
+          {session.guided_fallback_available && <button type="button" className="secondary-button" onClick={switchToGuided} disabled={!!busy}>
+            Switch to Guided Demo Mode
+          </button>}
+        </div>}
 
         {notice && <div className="notice" role="alert"><CircleAlert size={19} /><span>{notice}</span>
           <button className="secondary-button" onClick={refresh} disabled={!!busy}>{expired ? 'Start new session' : 'Refresh workspace'}</button></div>}
@@ -260,7 +282,7 @@ export function App() {
                 </div>}
                 {lines.map(line => <div key={line.id} className={`chat-line ${line.role}`}>
                   {line.role === 'assistant' && <span className="assistant-symbol"><Sparkles size={15} /></span>}
-                  <div><p className="chat-author">{line.role === 'user' ? 'You' : 'AgentTrust'}</p><p className="bubble">{line.text}</p></div>
+                  <div><p className="chat-author">{line.role === 'user' ? 'You' : line.mode ? modeName[line.mode] : 'AgentTrust'}</p><p className="bubble">{line.text}</p></div>
                 </div>)}
                 {busy === 'Agent is working' && <p className="working"><LoaderCircle size={15} className="animate-spin" /> Running agent workflow…</p>}
               </div>

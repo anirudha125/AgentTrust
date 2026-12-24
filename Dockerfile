@@ -25,7 +25,7 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements-run
     && python -m pip check
 
 COPY --chmod=0644 agent.py api.py api_schemas.py cli.py conversations.py evaluate.py mcp_client.py mcp_server.py model_context.py \
-    paypal_sandbox.py public_guided.py refund_policy.py refunds.py trajectory.py transactions.py web_session.py ./
+    paypal_sandbox.py public_guided.py public_usage.py refund_policy.py refunds.py trajectory.py transactions.py web_session.py ./
 
 USER 10001:10001
 
@@ -39,6 +39,6 @@ COPY --from=evaluation --chmod=0644 /tmp/evaluation-report.json /app/evaluation-
 
 EXPOSE 8501
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["python", "-c", "from urllib.request import urlopen; import json; assert json.load(urlopen('http://127.0.0.1:8501/api/health', timeout=3)) == {'status': 'ok'}; assert urlopen('http://127.0.0.1:8501/', timeout=3).status == 200"]
+    CMD ["python", "public_guided.py", "--healthcheck"]
 
 CMD ["python", "public_guided.py"]

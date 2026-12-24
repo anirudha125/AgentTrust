@@ -1,0 +1,206 @@
+import asyncio
+import json
+from dataclasses import replace
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+import api
+from public_guided import live_settings
+from public_usage import MODEL, Limits, MeteredTransport, PublicBlocked, UsageLedger
+
+
+HEADERS = {"X-AgentTrust-Action": "1"}
+URL = "https://demo.example"
+
+
+def completion(*, call=None, text="Synthetic result."):
+    message = {"role": "assistant", "content": text if not call else None}
+    if call:
+        name, args = call
+        message["tool_calls"] = [{"type": "function", "id": "call_one", "function": {
+            "name": name, "arguments": json.dumps(args),
+        }}]
+    return httpx.Response(200, json={
+        "id": "mock", "object": "chat.completion", "created": 1, "model": MODEL,
+        "usage": {"prompt_tokens": 450, "completion_tokens": 50, "total_tokens": 500},
+        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if call else "stop"}],
+    })
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    seen, replies = [], []
+
+    def respond(request):
+        assert request.headers["Authorization"] == "Bearer local-test-key"
+        payload = json.loads(request.content)
+        names = {tool["function"]["name"] for tool in payload["tools"]}
+        assert names == {"get_transaction", "list_transactions", "check_refund_eligibility", "prepare_refund"}
+        assert payload["model"] == MODEL and payload["max_completion_tokens"] == 512
+        assert b"unused-sandbox-test-secret" not in request.content
+        seen.append(payload)
+        reply = replies.pop(0) if replies else completion()
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setenv("GROQ_MODEL", "unapproved-model")
+    monkeypatch.setenv("PAYPAL_CLIENT_SECRET", "unused-sandbox-test-secret")
+    monkeypatch.setenv("AGENTTRUST_ENABLE_PAYPAL_SANDBOX", "1")
+    monkeypatch.setenv("AGENTTRUST_ENABLE_SANDBOX_REFUNDS", "1")
+    monkeypatch.setattr(api.httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(respond))
+    usage = UsageLedger(tmp_path / "usage.sqlite3", Limits())
+    live = api.PublicLive("local-test-key", usage, tmp_path / "disable-live")
+    app = api.create_app(published_authority="demo.example", published_tls=True, public_live=live)
+    with TestClient(app, base_url=URL, client=("203.0.113.12", 12345)) as client:
+        yield client, live, seen, replies
+
+
+def chat(client, text="Find a synthetic payment", mode="public_live"):
+    return client.post("/api/chat", headers=HEADERS, json={
+        "request_id": str(uuid4()), "message": text, "expected_mode": mode,
+    })
+
+
+def test_public_live_tls_configuration_and_emergency(monkeypatch, setup):
+    client, live, seen, _ = setup
+    with pytest.raises(ValueError, match="HTTPS"):
+        api.create_app(published_authority="demo.example", public_live=live)
+    monkeypatch.setenv("AGENTTRUST_PUBLIC_LIVE", "1")
+    with pytest.raises(ValueError, match="verified public HTTPS"):
+        live_settings(None)
+    assert client.post("http://demo.example/api/session", headers=HEADERS).status_code == 403
+    assert client.post("/api/session", headers={**HEADERS, "Origin": "http://demo.example"}).status_code == 403
+    session = client.post("/api/session", headers=HEADERS)
+    assert session.json()["mode"] == "public_live"
+    assert "Secure" in session.headers["set-cookie"]
+    live.stop_file.touch()
+    assert chat(client).json()["error"]["code"] == "mode_changed"
+    assert client.get("/api/session").json()["mode"] == "guided"
+    assert client.get("/api/session").json()["live_paused"]
+    assert chat(client, "Look up txn_001", mode="guided").status_code == 200
+    assert not seen
+
+
+def test_live_lookup_counts_both_provider_dispatches_and_reset_keeps_allowance(setup):
+    client, live, seen, replies = setup
+    client.post("/api/session", headers=HEADERS)
+    replies.extend([completion(call=("get_transaction", {"transaction_id": "txn_001"})), completion()])
+    reply = chat(client)
+    assert reply.json()["message"] == "Synthetic result."
+    assert reply.json()["mode"] == "public_live"
+    assert len(seen) == 2 and live.usage.active == 0
+    assert client.get("/api/session").json()["remaining_live_requests"] == 6
+    assert client.post("/api/session/reset", headers=HEADERS).json()["remaining_live_requests"] == 6
+    client.cookies.clear()
+    assert client.post("/api/session", headers={**HEADERS, "X-Forwarded-For": "198.51.100.1"}).json()["remaining_live_requests"] == 6
+    assert "local-test-key" not in client.get("/api/trajectory").text
+
+
+def test_public_live_proposal_still_requires_approval(setup):
+    client, _, seen, replies = setup
+    client.post("/api/session", headers=HEADERS)
+    replies.append(completion(call=("prepare_refund", {"transaction_id": "txn_001", "amount_cents": 300})))
+    response = chat(client).json()
+    proposal = response["pending_proposal"]["proposal_id"]
+    assert client.get("/api/transactions/txn_001").json()["refunded_cents"] == 499
+    assert chat(client, f"/approve {proposal}").status_code == 422
+    assert client.get("/api/transactions/txn_004").status_code == 404
+    assert client.post(f"/api/proposals/{proposal}/approve", headers=HEADERS).json()["status"] == "EXECUTED"
+    assert client.post(f"/api/proposals/{proposal}/approve", headers=HEADERS).json()["refunded_cents_after"] == 799
+    assert len(seen) == 1
+
+
+def test_provider_429_durable_cooldown_and_explicit_fallback(setup):
+    client, live, seen, replies = setup
+    client.post("/api/session", headers=HEADERS)
+    replies.append(httpx.Response(429, headers={"Retry-After": "120"}, text="private-upstream-data"))
+    assert "rate limited" in chat(client).json()["message"]
+    assert client.get("/api/session").json()["remaining_live_requests"] == 7
+    reopened = UsageLedger(live.usage.path, Limits())
+    with pytest.raises(PublicBlocked, match="rate limited"):
+        reopened.reserve("new-session", "new-peer", 200)
+    assert "seconds" in chat(client).json()["message"]
+    assert len(seen) == 1
+    assert client.post("/api/session/guided", headers=HEADERS).json()["mode"] == "guided"
+    assert chat(client, "Look up txn_001", mode="guided").json()["tool_calls"] == 1
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("private"), httpx.Response(500, text="private")])
+def test_public_provider_failures_count_once_and_close_graph(setup, failure):
+    client, live, seen, replies = setup
+    client.post("/api/session", headers=HEADERS)
+    replies.append(failure)
+    result = chat(client)
+    assert result.status_code == 200 and "private" not in result.text
+    assert len(seen) == 1 and live.usage.active == 0
+    assert client.get("/api/session").json()["remaining_live_requests"] == 7
+
+
+def test_rolling_limits_and_peer_bypass_resistance(tmp_path):
+    now = [100000]
+    limits = replace(Limits(), session_requests=1, peer_requests=2, requests_minute=3, requests_day=3,
+                     tokens_minute=10, tokens_day=20)
+    usage = UsageLedger(tmp_path / "usage.sqlite3", limits, clock=lambda: now[0])
+    peer = usage.peer_key("2001:db8::1")
+    assert peer == usage.peer_key("2001:db8::1234")
+    usage.reserve("a", peer, 5)
+    with pytest.raises(PublicBlocked, match="allowance"):
+        usage.reserve("a", "other-peer", 5)
+    usage.reserve("b", peer, 5)
+    with pytest.raises(PublicBlocked, match="allowance"):
+        usage.reserve("c", peer, 1)
+    with pytest.raises(PublicBlocked, match="minute"):
+        usage.reserve("c", "other-peer", 1)
+    now[0] += 61
+    usage.reserve("c", "other-peer", 10)
+    with pytest.raises(PublicBlocked, match="daily"):
+        usage.reserve("d", "third-peer", 1)
+    now[0] += 86400
+    assert usage.remaining("a", peer) == 1
+
+
+def test_transport_bounds_and_concurrency(tmp_path):
+    async def run():
+        usage = UsageLedger(tmp_path / "usage.sqlite3", Limits())
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def upstream(_):
+            entered.set()
+            await release.wait()
+            return completion()
+
+        transport = MeteredTransport(httpx.MockTransport(upstream), usage, "session", "peer", lambda: True)
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        payload = {"model": MODEL, "max_completion_tokens": 512, "stream": False}
+        with pytest.raises(PublicBlocked, match="input budget"):
+            await transport.handle_async_request(httpx.Request("POST", url, json={**payload, "input": "x" * 5000}))
+        with pytest.raises(PublicBlocked, match="configuration"):
+            await transport.handle_async_request(httpx.Request("POST", url, json={**payload, "max_completion_tokens": 513}))
+        task = asyncio.create_task(transport.handle_async_request(httpx.Request("POST", url, json=payload)))
+        await asyncio.wait_for(entered.wait(), 1)
+        with pytest.raises(PublicBlocked, match="busy"):
+            await transport.handle_async_request(httpx.Request("POST", url, json=payload))
+        release.set()
+        await task
+        assert usage.remaining("session", "peer") == 7 and usage.active == 0
+
+    asyncio.run(run())
+
+
+def test_emergency_switch_checked_at_dispatch(tmp_path):
+    async def run():
+        usage = UsageLedger(tmp_path / "usage.sqlite3", Limits())
+        live = api.PublicLive("local-test-key", usage, tmp_path / "disable-live")
+        upstream = httpx.MockTransport(lambda _: pytest.fail("Emergency stop sent a provider request."))
+        transport = MeteredTransport(upstream, usage, "session", "peer", live.enabled)
+        live.stop_file.touch()
+        with pytest.raises(PublicBlocked, match="disabled"):
+            await transport.handle_async_request(httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"))
+        assert usage.remaining("session", "peer") == 8
+
+    asyncio.run(run())

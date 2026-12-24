@@ -1,5 +1,8 @@
 export type Session = {
-  mode: 'guided' | 'live'
+  mode: 'guided' | 'live' | 'public_live'
+  remaining_live_requests: number | null
+  guided_fallback_available: boolean
+  live_paused: boolean
   merchant: string
   expires_in_seconds: number
   examples: string[]
@@ -37,6 +40,7 @@ export type Receipt = Proposal & {
 }
 
 export type Reply = {
+  mode: Session['mode']
   message: string | null
   run_id: string
   model_turns: number
@@ -112,10 +116,13 @@ async function request<T>(path: string, method: 'GET' | 'POST' = 'GET', body?: o
 
 export const api = {
   session: () => request<Session>('/session', 'POST'),
+  sessionStatus: () => request<Session>('/session'),
+  useGuided: () => request<Session>('/session/guided', 'POST'),
   reset: () => request<Session>('/session/reset', 'POST'),
   payments: () => request<Payment[]>('/transactions'),
   pending: () => request<Proposal | null>('/proposals/pending'),
-  chat: (message: string, request_id: string) => request<Reply>('/chat', 'POST', { message, request_id }),
+  chat: (message: string, request_id: string, expected_mode: Session['mode']) =>
+    request<Reply>('/chat', 'POST', { message, request_id, expected_mode }),
   decide: (id: string, decision: 'approve' | 'reject') => request<Receipt>(`/proposals/${encodeURIComponent(id)}/${decision}`, 'POST'),
   receipt: (id: string) => request<Receipt>(`/receipts/${encodeURIComponent(id)}`),
   trajectory: () => request<Trajectory>('/trajectory'),

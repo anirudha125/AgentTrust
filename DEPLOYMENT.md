@@ -65,3 +65,33 @@ sudo -n env AGENTTRUST_BIND="$interface_ip" AGENTTRUST_BROWSER_HOST="$browser_ho
 Verify `/_stcore/health` from outside the VM and recheck any other services on the host. Container replacement discards synthetic sessions in either direction.
 
 The public demo is an anonymous HTTP workspace for synthetic data. Use the private loopback CLI for PayPal Sandbox and local loopback FastAPI for live Groq. The guided image starts one FastAPI worker with one CPU, 512 MiB of memory, 128 processes, and a 128 MiB temporary filesystem. Sessions and their data expire or are discarded when the container restarts.
+
+## Public-live HTTPS preparation
+
+The currently deployed HTTP service stays guided. The supplied overlays use direct Uvicorn TLS with proxy headers disabled, so the app can meter the socket peer. An existing reverse proxy is a separate design choice. Its shared peer address would otherwise collapse visitor allowances. Keep current Blogger Engine, SentinelEval, and OCI networking unchanged until a separate change is approved.
+
+**Selected certificate.** Use a Let's Encrypt short-lived IP certificate for `141.148.198.115`. Serve HTTPS on the existing TCP 8502 binding. Certbot standalone HTTP-01 needs inbound TCP 80 on the VM public interface at every renewal. It only listens while validating. No additional TLS port or DNS name is needed. Keep the existing guided service for rollback until the external HTTPS checks pass. [Let's Encrypt IP certificates and Certbot](https://letsencrypt.org/2026/03/11/shorter-certs-certbot)
+
+1. Check approved OCI and host TCP 80 reachability. Install a current Certbot in an isolated environment, and install `deploy/renew-agenttrust-ip.sh` as a root-owned executable outside the checkout. Prepare the root-owned TLS directory and pass it as the second hook argument. The hook validates chain, IP and key, stages the files as root:10001 with mode 0640, atomically switches `current`, and restarts only the AgentTrust TLS container after matching its Compose labels and mount.
+2. Stage HTTPS guided first with `docker compose -f compose.yaml -f compose.https.yaml up -d --build --wait demo` in the approved test deployment. Set `AGENTTRUST_TLS_DIRECTORY`, `AGENTTRUST_BIND`, `AGENTTRUST_BROWSER_HOST` without scheme or port, and `AGENTTRUST_PORT` to the approved values. Do not run this against the existing live Compose project until the rollout is approved. At port 443 the hostname has no explicit port.
+3. Validate the external hostname/IP and certificate trust with a normal browser and HTTPS client, without disabling certificate checks. Verify health, assets, Secure cookie, and the complete guided workflow. The health check verifies the public certificate identity over container loopback using the host name as SNI.
+4. The approved two-call read-only synthetic lookup returned HTTP 200 twice with a successful scoped MCP lookup. Both responses reported 100 requests per day and 8,000 tokens per minute for this key/model. Defaults of 40 requests per day and 6,500 reserved tokens per minute leave headroom against those reported ceilings. Check the organization dashboard for any additional or changed limits before activation, and lower the `AGENTTRUST_PUBLIC_*` values if the same key is used elsewhere. [Groq rate limits](https://console.groq.com/docs/rate-limits)
+5. Prepare `AGENTTRUST_USAGE_DIRECTORY` as an existing persistent, private directory writable by UID 10001. Back it up and preserve it across replacements. Prepare `AGENTTRUST_GROQ_SECRET_PATH` as a local secret file outside the checkout readable by UID 10001, with no broad access. Compose mounts the key rather than passing it in environment variables. Keep certificate, usage and key paths outside the build context.
+6. After verification and rollout approval, add `-f compose.public-live.yaml` after the HTTPS overlay. Set `AGENTTRUST_PUBLIC_HTTPS_VERIFIED=1`, `AGENTTRUST_PUBLIC_QUOTA_REVIEWED=1` and `AGENTTRUST_PUBLIC_LIVE=1`. Live is then the default for new public workspaces. Verify the correct badge, allowance, synthetic review, labelled fallback and reset behavior. Preserve the current image for targeted rollback.
+
+For an emergency stop, create `disable-live` in the host usage directory. The dispatch boundary checks it before each new request. Requests already sent finish or time out. No further public provider call starts while the file exists. Status moves to labelled Guided Demo Mode; stale chat submissions must refresh before retrying. Recreating with `AGENTTRUST_PUBLIC_LIVE=0` also disables live. Keep the ledger during a rollback so the same budgets still apply on reactivation. Removing the emergency file resumes live for workspaces that have not explicitly selected guided.
+
+### Dedicated renewal
+
+Use separate Certbot state and a dedicated twice-daily systemd timer. Replace the operator email with your ACME contact. Prepare the certificate directory before running Certbot. Verify the staging challenge with `--dry-run` first, then remove that option for issuance.
+
+```sh
+sudo install -d -m 0750 -o root -g 10001 /var/lib/agenttrust-tls
+sudo /opt/agenttrust-certbot/bin/certbot certonly --standalone \
+  --config-dir /etc/agenttrust-letsencrypt --work-dir /var/lib/agenttrust-acme --logs-dir /var/log/agenttrust-acme \
+  --cert-name agenttrust-ip --ip-address 141.148.198.115 --preferred-profile shortlived \
+  --non-interactive --agree-tos --email "$ACME_EMAIL" \
+  --deploy-hook '/usr/local/sbin/renew-agenttrust-ip 141.148.198.115 /var/lib/agenttrust-tls'
+```
+
+The timer command is the same isolated Certbot executable and three state-directory flags with `renew --cert-name agenttrust-ip`. After the guided TLS container is running, run that renewal command with `--dry-run --run-deploy-hooks`. Certbot uses the active certificate for the dry-run hook, so this checks the renewal challenge and the reload/health path separately without installing a staging certificate. Verify the running timer, publicly served certificate identity and expiration, and continued healthy guided operation before enabling live. The hook retains the previous release for rollback. Monitor service health and the short certificate expiry.

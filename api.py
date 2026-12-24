@@ -4,9 +4,9 @@ import argparse
 import asyncio
 import json
 import os
+import sqlite3
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
-from ipaddress import IPv4Address
 from pathlib import Path
 from secrets import token_urlsafe
 from time import monotonic
@@ -14,6 +14,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+import httpx
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.messages import AIMessage
@@ -27,8 +28,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from api_schemas import (ChatReply, ChatRequest, EmptyRequest, ErrorResponse, EvaluationReport, Health,
                          Payment, Proposal, Receipt, SessionInfo, TrajectoryResponse)
 from conversations import ConversationError
+from cli import create_groq_model
 from evaluate import metrics
 from refund_policy import STANDARD_REVIEW
+from public_usage import MeteredTransport, UsageLedger, inference_error
 from refunds import HumanRefundDecision, RefundRequest
 from trajectory import record
 from transactions import DEMO_MERCHANT
@@ -58,9 +61,11 @@ def error(status: int, code: str, message: str) -> HTTPException:
 
 
 class RequestGuard:
-    def __init__(self, app: ASGIApp, *, origins: tuple[str, ...], hosts: frozenset[str], mode: str, same_origin: bool):
+    def __init__(self, app: ASGIApp, *, origins: tuple[str, ...], hosts: frozenset[str], mode: str, same_origin: bool,
+                 require_tls: bool):
         self.app, self.origins, self.hosts, self.mode = app, origins, hosts, mode
         self.same_origin = same_origin
+        self.require_tls = require_tls
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -70,11 +75,13 @@ class RequestGuard:
         host = headers.get("host", "").lower()
         origin = headers.get("origin")
         failure = None
-        if host not in self.hosts:
+        if self.require_tls and scope.get("scheme") != "https":
+            failure = (403, "https_required", "This workspace requires HTTPS.")
+        elif host not in self.hosts:
             failure = (400, "invalid_host", "Use the configured API address.")
         elif self.mode == "live" and (scope.get("client") or ("",))[0] not in {"127.0.0.1", "::1"}:
             failure = (403, "local_only", "Live mode requires a loopback connection.")
-        elif origin is not None and (origin not in self.origins or (self.same_origin and origin != f"http://{host}")):
+        elif origin is not None and (origin not in self.origins or (self.same_origin and origin != f"{scope['scheme']}://{host}")):
             failure = (403, "origin_denied", "This browser origin is not allowed.")
 
         body = bytearray()
@@ -127,6 +134,24 @@ class BrowserSession:
     expires_at: float
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     chats: dict[UUID4, tuple[str, ChatReply | None]] = field(default_factory=dict)
+    peer: str = ""
+    guided: bool = False
+
+
+@dataclass(frozen=True)
+class PublicLive:
+    api_key: str = field(repr=False)
+    usage: UsageLedger
+    stop_file: Path
+
+    def enabled(self) -> bool:
+        try:
+            self.stop_file.lstat()
+        except FileNotFoundError:
+            return self.stop_file.parent.is_dir()
+        except OSError:
+            pass
+        return False
 
 
 def session_origin(value: str) -> str:
@@ -150,19 +175,25 @@ def receipt_data(request: RefundRequest) -> Receipt:
 
 def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: float = SESSION_SECONDS,
                extra_origins: tuple[str, ...] = (), report_path: Path = REPORT_PATH,
-               frontend_path: Path = FRONTEND_PATH, published_authority: str | None = None) -> FastAPI:
+               frontend_path: Path = FRONTEND_PATH, published_authority: str | None = None,
+               published_tls: bool = False, public_live: PublicLive | None = None) -> FastAPI:
+    if public_live and (not published_authority or not published_tls or mode != "guided"):
+        raise ValueError("Public live inference requires the synthetic HTTPS entry point.")
     authorities = {f"{host}:{PORT}" for host in HOSTS}
     origins = tuple(f"http://{host}" for host in sorted(authorities)) + tuple(map(session_origin, extra_origins))
     if published_authority:
         if mode != "guided" or extra_origins:
             raise ValueError("The public entry point supports guided mode and same-origin requests only.")
-        host, separator, port = published_authority.partition(":")
-        if host not in HOSTS:
-            IPv4Address(host)
-        if not separator or not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
-            raise ValueError("The public address must have an explicit port.")
-        authorities = {published_authority, *(f"{loopback}:{port}" for loopback in HOSTS), "127.0.0.1:8501"}
-        origins = tuple(f"http://{authority}" for authority in sorted(authorities))
+        address = urlsplit(f"//{published_authority}")
+        port = address.port
+        canonical = address.hostname and (address.hostname + (f":{port}" if port else ""))
+        if canonical != published_authority or (not published_tls and not port):
+            raise ValueError("Set a valid public hostname or IP and the published port.")
+        authorities = {published_authority} if published_tls else {
+            published_authority, *(f"{loopback}:{port}" for loopback in HOSTS), "127.0.0.1:8501",
+        }
+        scheme = "https" if published_tls else "http"
+        origins = tuple(f"{scheme}://{authority}" for authority in sorted(authorities))
     sessions: dict[str, BrowserSession] = {}
     active_actions = 0
 
@@ -194,7 +225,7 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
         status: {"model": ErrorResponse} for status in (403, 404, 409, 422, 429, 503)
     })
     app.add_middleware(RequestGuard, origins=origins, hosts=frozenset(authorities), mode=mode,
-                       same_origin=bool(published_authority))
+                       same_origin=bool(published_authority), require_tls=published_tls)
     if not published_authority:
         app.add_middleware(CORSMiddleware, allow_origins=list(origins), allow_credentials=True,
                            allow_methods=["GET", "POST"], allow_headers=[ACTION_HEADER, "Content-Type"])
@@ -227,7 +258,15 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
     def current(request: Request) -> BrowserSession | None:
         expire()
         item = sessions.get(request.cookies.get(COOKIE, ""))
-        return item if item and item.expires_at > monotonic() else None
+        return item if item and item.expires_at > monotonic() and item.peer == peer_key(request) else None
+
+    def peer_key(request: Request) -> str:
+        if not public_live:
+            return ""
+        try:
+            return public_live.usage.peer_key(request.client.host if request.client else "")
+        except ValueError:
+            raise error(403, "peer_required", "The public workspace requires a direct connection.") from None
 
     async def session(request: Request):
         item = current(request)
@@ -238,26 +277,50 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
         async with item.lock:
             yield item
 
-    def new_session() -> tuple[str, BrowserSession]:
+    def new_session(peer: str) -> tuple[str, BrowserSession]:
         if len(sessions) >= MAX_SESSIONS:
             raise error(429, "session_capacity", "The demo is at session capacity.")
         key = token_urlsafe(32)
-        item = BrowserSession(WebSession(sandbox_reads=False), monotonic() + session_seconds)
+        item = BrowserSession(WebSession(sandbox_reads=False), monotonic() + session_seconds, peer=peer)
         sessions[key] = item
         return key, item
 
-    def session_info(key: str, item: BrowserSession, response: Response) -> SessionInfo:
-        seconds = max(1, int(item.expires_at - monotonic()))
-        response.set_cookie(COOKIE, key, max_age=seconds, httponly=True, samesite="strict", path="/api")
-        return SessionInfo(mode=mode, merchant=DEMO_MERCHANT, expires_in_seconds=seconds, examples=list(EXAMPLES))
+    def live_for(item: BrowserSession) -> bool:
+        return bool(public_live and public_live.enabled() and not item.guided)
 
-    async def act(item: BrowserSession, **action) -> None:
+    def session_info(item: BrowserSession) -> SessionInfo:
+        seconds = max(1, int(item.expires_at - monotonic()))
+        try:
+            remaining = public_live.usage.remaining(item.workspace.thread_id, item.peer) if public_live else None
+        except sqlite3.Error:
+            remaining = None
+        return SessionInfo(mode="public_live" if live_for(item) else mode, merchant=DEMO_MERCHANT,
+                           expires_in_seconds=seconds, examples=list(EXAMPLES), remaining_live_requests=remaining,
+                           guided_fallback_available=bool(public_live), live_paused=bool(public_live and not public_live.enabled()))
+
+    def with_cookie(key: str, item: BrowserSession, response: Response) -> SessionInfo:
+        info = session_info(item)
+        response.set_cookie(COOKIE, key, max_age=info.expires_in_seconds, httponly=True, samesite="strict",
+                            path="/api", secure=published_tls)
+        return info
+
+    async def act(item: BrowserSession, *, public_prompt: bool = False, **action) -> None:
         nonlocal active_actions
         if active_actions >= MAX_ACTIVE_ACTIONS:
             raise error(429, "action_capacity", "The demo is at its concurrent action limit.")
         active_actions += 1
         try:
-            await item.workspace.act(mode, **action)
+            if public_live and public_prompt:
+                transport = MeteredTransport(httpx.AsyncHTTPTransport(trust_env=False, retries=0), public_live.usage,
+                                             item.workspace.thread_id, item.peer, public_live.enabled)
+                async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+                    model = create_groq_model(public_live.api_key, public_client=client,
+                                              output_tokens=public_live.usage.limits.output_tokens)
+                    await item.workspace.act(mode, **action, public_model=model, public_key=public_live.api_key,
+                                             model_error_message=inference_error)
+            else:
+                # Decisions and reconciliation never require a provider call.
+                await item.workspace.act(mode, **action)
         except ConversationError:
             raise error(409, "workflow_conflict", "Check the stored proposal or receipt before continuing.") from None
         except Exception:
@@ -280,8 +343,17 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
         item = current(request)
         if item:
             response.status_code = 200
-            return session_info(request.cookies[COOKIE], item, response)
-        return session_info(*new_session(), response)
+            return with_cookie(request.cookies[COOKIE], item, response)
+        return with_cookie(*new_session(peer_key(request)), response)
+
+    @app.get("/api/session")
+    async def session_status(item: ActiveSession) -> SessionInfo:
+        return session_info(item)
+
+    @app.post("/api/session/guided")
+    async def use_guided(item: ActiveSession, _body: EmptyRequest | None = None) -> SessionInfo:
+        item.guided = True
+        return session_info(item)
 
     @app.post("/api/session/reset")
     async def reset(request: Request, response: Response, item: ActiveSession,
@@ -289,12 +361,13 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
         old_key = request.cookies[COOKIE]
         del sessions[old_key]
         try:
-            replacement = new_session()
+            replacement = new_session(item.peer)
+            replacement[1].guided = item.guided
         except Exception:
             sessions[old_key] = item
             raise
         item.workspace.close()
-        return session_info(*replacement, response)
+        return with_cookie(*replacement, response)
 
     @app.get("/api/transactions")
     async def transactions(item: ActiveSession) -> list[Payment]:
@@ -323,19 +396,23 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
             raise error(409, "request_conflict", "This request ID was already used.")
         if pending(item):
             raise error(409, "review_pending", "Resolve the pending proposal before sending a new message.")
+        public_prompt = live_for(item)
+        if public_live and body.expected_mode != ("public_live" if public_prompt else "guided"):
+            raise error(409, "mode_changed", "The demo mode changed. Review the current mode before sending again.")
         if len(item.chats) >= MAX_CHATS:
             raise error(429, "chat_limit", "Reset the session to start a new conversation.")
         item.chats[body.request_id] = (body.message, None)
         if item.workspace.state.get("proposal"):
             # Finish recording a committed receipt in the graph before starting another turn.
             await act(item)
-        await act(item, prompt=body.message)
+        await act(item, prompt=body.message, public_prompt=public_prompt)
         state = item.workspace.state
         latest = state["messages"][-1]
         review = pending(item)
         reply = ChatReply(message=latest.text if isinstance(latest, AIMessage) else None, run_id=state["run_id"],
                           model_turns=state["model_turns"], tool_calls=state["tool_calls"],
-                          pending_proposal=Proposal(**proposal_data(review)) if review else None)
+                          pending_proposal=Proposal(**proposal_data(review)) if review else None,
+                          mode="public_live" if public_prompt else mode)
         item.chats[body.request_id] = (body.message, reply)
         return reply
 

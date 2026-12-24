@@ -67,6 +67,7 @@ def build_agent(
     trace: Trajectory | None = None, context_limits: ContextLimits | None = None,
     proposal_tool: str = "prepare_refund", proposal_transaction: str | None = None,
     refund_lookup=get_refund_request, format_receipt=refund_receipt,
+    model_error_message: Callable[[Exception], str | None] | None = None,
 ) -> CompiledStateGraph:
     tool_schemas = [
         {"type": "function", "function": {
@@ -112,10 +113,12 @@ def build_agent(
             record(*scope, "model", "timeout", latency_ms=(perf_counter() - started) * 1000,
                    input_tokens=None, output_tokens=None, total_tokens=None)
             return {**update, "messages": [AIMessage(content="The model request timed out. Please try again.")]}
-        except Exception:
+        except Exception as exc:
             record(*scope, "model", "error", latency_ms=(perf_counter() - started) * 1000,
                    input_tokens=None, output_tokens=None, total_tokens=None)
-            return {**update, "messages": [AIMessage(content="The model request failed. Check the Groq configuration or connection.")]}
+            safe_message = model_error_message(exc) if model_error_message else None
+            return {**update, "messages": [AIMessage(content=safe_message or
+                        "The model request failed. Check the Groq configuration or connection.")]}
         usage = response.usage_metadata or {}
         raw_usage = response.response_metadata.get("token_usage")
         if isinstance(raw_usage, dict):

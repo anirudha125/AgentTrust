@@ -79,6 +79,7 @@ For Vite development, launch FastAPI with `AGENTTRUST_API_ORIGINS=http://127.0.0
 | Mode | Model and payments | Entry point |
 | --- | --- | --- |
 | Public or local guided | Scripted model and synthetic payments | `api.py` or the guided Docker image |
+| Public live, prepared | Groq `openai/gpt-oss-20b` and isolated synthetic payments | HTTPS deployment with verified TLS, confirmed quota, and an explicit server opt-in |
 | Private live Groq | Configured Groq model and synthetic payments | `api.py --live` on loopback |
 | Private PayPal Sandbox | Configured Sandbox capture and explicitly approved Sandbox refund | Local CLI only |
 
@@ -98,6 +99,10 @@ npm.cmd --prefix frontend run build
 With local servers stopped, install Chromium in `frontend` with `npx.cmd playwright install chromium`, then run `npm.cmd run test:browser`. `PLAYWRIGHT_CHANNEL=msedge` selects an existing Edge installation. The browser suite starts and stops the local FastAPI and Vite processes.
 
 ## Docker
+
+The deployed portfolio URL still serves Guided Demo Mode over HTTP. A verified HTTPS installation can start new workspaces in Live AI Mode, with a labelled scripted fallback. The dashboard shows the remaining 24-hour live request allowance. Use synthetic examples only. Do not submit real payment details or personal information. [HTTPS activation checklist](DEPLOYMENT.md#public-live-https-preparation)
+
+Provisional limits are eight provider requests per session and peer network in a rolling day, three globally per minute, 40 globally per day, and one in flight. The token pools are 6,500 per minute and 100,000 per day. Each request has a 4,600 serialized-byte input cap and a 512 completion-token limit. The app reserves bytes plus framing headroom and completion tokens before dispatch, then uses reported token usage on a successful response when available. Confirm the configured account limits before enabling live mode. [Groq rate limits](https://console.groq.com/docs/rate-limits)
 
 ```sh
 docker compose build demo

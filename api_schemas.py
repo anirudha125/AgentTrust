@@ -14,6 +14,7 @@ class ChatRequest(EmptyRequest):
 
     request_id: UUID4
     message: str = Field(min_length=1, max_length=1500)
+    expected_mode: Literal["guided", "live", "public_live"] | None = None
 
 
 class ErrorDetail(BaseModel):
@@ -30,10 +31,13 @@ class Health(BaseModel):
 
 
 class SessionInfo(BaseModel):
-    mode: Literal["guided", "live"]
+    mode: Literal["guided", "live", "public_live"]
     merchant: str
     expires_in_seconds: int
     examples: list[str]
+    remaining_live_requests: int | None = None
+    guided_fallback_available: bool = False
+    live_paused: bool = False
 
 
 class Payment(BaseModel):
@@ -73,6 +77,7 @@ class ChatReply(BaseModel):
     model_turns: int
     tool_calls: int
     pending_proposal: Proposal | None
+    mode: Literal["guided", "live", "public_live"]
 
 
 class Usage(BaseModel):

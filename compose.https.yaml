@@ -1,0 +1,12 @@
+services:
+  demo:
+    environment:
+      AGENTTRUST_TLS_CERT: /run/agenttrust-tls/current/fullchain.pem
+      AGENTTRUST_TLS_KEY: /run/agenttrust-tls/current/privkey.pem
+    volumes:
+      - type: bind
+        source: ${AGENTTRUST_TLS_DIRECTORY:?Point to the provisioned certificate directory}
+        target: /run/agenttrust-tls
+        read_only: true
+        bind:
+          create_host_path: false

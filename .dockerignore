@@ -12,6 +12,7 @@
 !model_context.py
 !paypal_sandbox.py
 !public_guided.py
+!public_usage.py
 !refund_policy.py
 !refunds.py
 !trajectory.py

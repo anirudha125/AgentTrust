@@ -28,10 +28,15 @@ from trajectory import Trajectory, record
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 
 
-def create_groq_model(api_key: str, timeout: float = 30):
-    model_name = os.getenv("GROQ_MODEL", "").strip() or DEFAULT_MODEL
+def create_groq_model(api_key: str, timeout: float = 30, *, public_client=None, output_tokens: int = 512):
+    model_name = DEFAULT_MODEL if public_client else os.getenv("GROQ_MODEL", "").strip() or DEFAULT_MODEL
     options = {"include_reasoning": False} if model_name.startswith("openai/gpt-oss-") else {}
-    return ChatGroq(model=model_name, api_key=api_key, max_retries=0, timeout=timeout + 1, model_kwargs=options)
+    public = {}
+    if public_client:
+        options.update(max_completion_tokens=output_tokens)
+        public = {"http_async_client": public_client, "base_url": "https://api.groq.com",
+                  "reasoning_effort": "low"}
+    return ChatGroq(model=model_name, api_key=api_key, max_retries=0, timeout=timeout + 1, model_kwargs=options, **public)
 
 
 def read_prompt(label: str) -> str:

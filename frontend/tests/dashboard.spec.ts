@@ -104,3 +104,28 @@ test('a conflicting request can be retried and a missing session can be recreate
   await page.getByRole('button', { name: 'Start new session', exact: true }).click()
   await expect(firstPayment(page)).toContainText('$4.99')
 })
+
+test('public live allowance and explicit guided fallback are labelled', async ({ page }) => {
+  test.skip(Boolean(process.env.PLAYWRIGHT_PUBLIC_URL), 'Mocked mode UI check runs locally.')
+  let guided = false
+  const decorate = async (route: import('@playwright/test').Route) => {
+    const response = await route.fetch()
+    const body = await response.json()
+    await route.fulfill({ response, json: {
+      ...body, mode: guided ? 'guided' : 'public_live', remaining_live_requests: 1,
+      guided_fallback_available: true, live_paused: false,
+    } })
+  }
+  await page.route('**/api/session', decorate)
+  await page.route('**/api/session/guided', async route => {
+    guided = true
+    await decorate(route)
+  })
+  await ready(page)
+  await expect(page.getByText('Live AI Mode', { exact: true })).toBeVisible()
+  await expect(page.getByText('Remaining live provider requests: 1')).toBeVisible()
+  await expect(page.getByText(/Do not submit real payment details/)).toBeVisible()
+  await page.getByRole('button', { name: 'Switch to Guided Demo Mode' }).click()
+  await expect(page.getByText('Guided Demo Mode', { exact: true })).toBeVisible()
+  await expect(page.getByRole('alert')).toContainText('scripted response')
+})
