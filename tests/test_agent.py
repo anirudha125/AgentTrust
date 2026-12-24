@@ -124,7 +124,7 @@ async def test_tool_budget_applies_to_batched_calls_and_later_turns(payment_sess
 async def test_conversation_memory_and_request_counters(payment_session, tools):
     model = ScriptedModel(
         AIMessage(content="", tool_calls=[tool_call("list_transactions", {})]),
-        AIMessage(content="First answer."),
+        AIMessage(content="Found 23 payments."),
         AIMessage(content="Follow-up answer."),
         AIMessage(content="Separate answer."),
     )
@@ -132,7 +132,8 @@ async def test_conversation_memory_and_request_counters(payment_session, tools):
     await run_request(agent, "thread-one", "List payments")
     follow_up = await run_request(agent, "thread-one", "What did you list?")
     await run_request(agent, "thread-two", "Hello")
-    assert "First answer." in [message.text for message in model.inputs[2]]
+    assert f"Found 0 {DEMO_MERCHANT} payments." in [message.text for message in model.inputs[2]]
+    assert "Found 23 payments." not in [message.text for message in model.inputs[2]]
     assert len(model.inputs[3]) == 2
     assert (follow_up["model_turns"], follow_up["tool_calls"]) == (1, 0)
 
@@ -148,7 +149,19 @@ async def test_transport_failure_returns_safe_error(payment_session, tools):
     error = result["messages"][-2]
     assert (error.status, error.content) == ("error", "The payment server is unavailable.")
     assert result["tool_calls"] == 1
+    assert "could not verify" in result["messages"][-1].text
     assert all("private" not in event for event in events)
+
+
+async def test_list_response_fails_closed_if_mcp_returns_another_merchant(payment_session, tools):
+    payment_session.call_tool.return_value = CallToolResult(content=[], structuredContent={"transactions": [
+        {"transaction_id": "txn_004", "merchant": "Copper Kite Goods", "amount_cents": 3499,
+         "status": "succeeded", "refunded_cents": 0, "currency": "USD"},
+    ]})
+    model = ScriptedModel(AIMessage(content="", tool_calls=[tool_call("list_transactions", {})]),
+                          AIMessage(content="Found one payment, txn_004."))
+    result = await run_request(build_agent(model, payment_session, tools), "demo", "List payments")
+    assert result["messages"][-1].text == "The application could not verify the merchant's transaction list."
 
 
 async def test_real_mcp_subprocess(tmp_path, monkeypatch):

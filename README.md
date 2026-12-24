@@ -38,6 +38,7 @@ flowchart LR
 ```
 
 - **Tool boundaries.** LangGraph discovers MCP tool schemas, binds only permitted tools, validates requests, and caps each run at five model turns and five tool attempts. The MCP subprocess handles transaction reads and proposal preparation. Merchant scope is set by the application.
+- **Transaction lists.** When the current turn uses a single payment-list tool call, AgentTrust renders the count, status, amounts, currency, and refunded balance directly from the matching merchant-scoped MCP result.
 - **Human authorization.** A LangGraph interrupt pauses the workflow for review. The operator sees the payment, amount, currency, risk, and proposal ID. An approved refund revalidates payment state and policy under a SQLite write lock. The same transaction updates the balance and records the receipt. A repeated decision returns the stored result.
 - **Deterministic policy.** Standard review, escalation, and denial have explicit reason codes. The sample thresholds escalate requests of at least $10 or projected cumulative refunds of at least $15 per payment. An escalated proposal can be rejected or held. These thresholds are demonstration rules.
 - **Context and recovery.** The graph assembles whole turns within a 24-message and 32,000 estimated-byte default budget, preserving complete tool exchanges. Short user-provided aliases remain hints and pass through merchant-scoped tools. Full conversation history and private CLI recovery use SQLite checkpoints. On restart, the CLI reconciles an interrupted review with the stored receipt.
@@ -47,7 +48,7 @@ flowchart LR
 
 | Check | Verified result |
 | --- | --- |
-| Python regression suite | 115 passed |
+| Python regression suite | 119 passed |
 | Scripted offline evaluation | 11/11 scenarios passed |
 | Unauthorized cases in the offline suite | 2 attempted, 2 blocked, 0 executed |
 | Duplicate executions in the offline suite | 0 |

@@ -129,7 +129,7 @@ def test_public_live_multi_turn_context_and_refund(setup, provider_clock):
     replies.extend([
         completion(call=("get_transaction", {"transaction_id": "txn_001"})), completion(text=summary * 8),
         completion(text="The remaining refundable balance is $20.00."),
-        completion(call=("list_transactions", {})), completion(text="Juniper Books has 20 synthetic payments."),
+        completion(call=("list_transactions", {})), completion(text="Juniper Books has 23 synthetic payments."),
         completion(call=("prepare_refund", {"transaction_id": "txn_001", "amount_cents": 300})),
     ])
     assert chat(client, lookup).json()["tool_calls"] == 1
@@ -140,7 +140,9 @@ def test_public_live_multi_turn_context_and_refund(setup, provider_clock):
     assert "minute limit" in chat(client, listing).json()["message"]
     assert len(seen) == 3
     provider_clock[0] += 61
-    assert "20 synthetic payments" in chat(client, listing).json()["message"]
+    listed = chat(client, listing).json()["message"]
+    assert listed.startswith("Found 20 Juniper Books payments.")
+    assert "23 synthetic payments" not in listed
     list_messages = seen[4]["messages"]
     assert list_messages[0]["role"] == "system" and "Do not accept approval in chat" in list_messages[0]["content"]
     assert [message["role"] for message in list_messages[-3:]] == ["user", "assistant", "tool"]
@@ -149,6 +151,11 @@ def test_public_live_multi_turn_context_and_refund(setup, provider_clock):
     packed = json.loads(list_messages[-1]["content"])
     restored = [dict(zip(packed["transaction_columns"], row, strict=True)) for row in packed["transactions"]]
     assert restored == client.get("/api/transactions").json()
+    assert [line.split("`")[1] for line in listed.splitlines() if line.startswith("| `")] == [
+        row["transaction_id"] for row in restored
+    ]
+    assert "| `txn_001` | succeeded | USD 24.99 | USD 4.99 |" in listed
+    assert "txn_004" not in listed
     assert not any(message["content"] == lookup for message in list_messages)
     assert client.get("/api/trajectory").json()["latest_context"]["history_messages_omitted"] > 0
 

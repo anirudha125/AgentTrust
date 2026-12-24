@@ -12,7 +12,7 @@ from typing import Literal
 from uuid import uuid4
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -33,6 +33,7 @@ from trajectory import Trajectory, record, record_policy
 MAX_MODEL_TURNS = 5
 MAX_TOOL_CALLS = 5
 READ_TOOLS = frozenset({"get_transaction", "list_transactions", "check_refund_eligibility"})
+LIST_UNAVAILABLE = "The application could not verify the merchant's transaction list."
 SYSTEM_MESSAGE = SystemMessage(content=(
     "You are the AgentTrust demo assistant. Use tools for payment facts. "
     "Use prepare_refund when the user asks to make a refund and check_refund_eligibility "
@@ -57,6 +58,45 @@ def redact_credentials(text: str, api_key: str) -> str:
     if api_key:
         text = text.replace(api_key, "[redacted]")
     return re.sub(r"gsk_[A-Za-z0-9_-]+", "[redacted]", text)
+
+
+def transaction_list_reply(history: list[BaseMessage], merchant: str) -> str | None:
+    """Use only a standalone list call and its matching result from this turn."""
+    start = next((index for index in range(len(history) - 1, -1, -1)
+                  if isinstance(history[index], HumanMessage)), len(history))
+    exchange = history[start + 1:]
+    if len(exchange) != 2 or not isinstance(exchange[0], AIMessage) or not isinstance(exchange[1], ToolMessage):
+        return None
+    request, result = exchange
+    calls = request.tool_calls + request.invalid_tool_calls
+    if len(calls) != 1 or calls[0]["name"] != "list_transactions" or calls[0].get("id") != result.tool_call_id:
+        return None
+
+    if result.status != "success":
+        return LIST_UNAVAILABLE
+    try:
+        payload = json.loads(result.text)
+    except ValueError:
+        return LIST_UNAVAILABLE
+    rows = payload.get("transactions") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return LIST_UNAVAILABLE
+
+    table = [f"Found {len(rows)} {merchant} payments.", "", "| Payment | Status | Amount | Refunded |",
+             "| --- | --- | ---: | ---: |"]
+    for row in rows:
+        if not isinstance(row, dict) or row.get("merchant") != merchant:
+            return LIST_UNAVAILABLE
+        identifier, status, currency = (row.get(key) for key in ("transaction_id", "status", "currency"))
+        amount, refunded = row.get("amount_cents"), row.get("refunded_cents")
+        if (not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", identifier)
+                or status not in ("succeeded", "pending", "failed", "refunded")
+                or not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3}", currency)
+                or type(amount) is not int or type(refunded) is not int or not 0 <= refunded <= amount):
+            return LIST_UNAVAILABLE
+        table.append(f"| `{identifier}` | {status} | {currency} {amount // 100}.{amount % 100:02d} | "
+                     f"{currency} {refunded // 100}.{refunded % 100:02d} |")
+    return "\n".join(table) if rows else table[0]
 
 
 def build_agent(
@@ -91,6 +131,9 @@ def build_agent(
         turn = state["model_turns"] + 1
         scope = (trace, config["configurable"]["thread_id"], state.get("run_id"))
         history = state["messages"]
+        listing = transaction_list_reply(history, merchant)
+        if listing:
+            listing = redact_credentials(listing, api_key)
         memory = state.get("working_memory", {"references": [], "aliases": {}})
         if turn == 1 and history and isinstance(history[-1], HumanMessage):
             memory = remember(memory, history[-1].text)
@@ -105,7 +148,8 @@ def build_agent(
                 text = "The demo's live token capacity is limited. Try again later or switch to Guided Demo Mode."
             else:
                 text = "This request and its required context exceed the model input budget. Try a shorter request or a narrower lookup."
-            return {"messages": [AIMessage(content=text)], "model_turns": state["model_turns"]}
+            content = listing if listing and listing != LIST_UNAVAILABLE else text
+            return {"messages": [AIMessage(content=content)], "model_turns": state["model_turns"]}
 
         update = {"model_turns": turn, "working_memory": memory}
         started = perf_counter()
@@ -117,12 +161,12 @@ def build_agent(
         except TimeoutError:
             record(*scope, "model", "timeout", latency_ms=(perf_counter() - started) * 1000,
                    input_tokens=None, output_tokens=None, total_tokens=None)
-            return {**update, "messages": [AIMessage(content="The model request timed out. Please try again.")]}
+            return {**update, "messages": [AIMessage(content=listing or "The model request timed out. Please try again.")]}
         except Exception as exc:
             record(*scope, "model", "error", latency_ms=(perf_counter() - started) * 1000,
                    input_tokens=None, output_tokens=None, total_tokens=None)
             safe_message = model_error_message(exc) if model_error_message else None
-            return {**update, "messages": [AIMessage(content=safe_message or
+            return {**update, "messages": [AIMessage(content=listing or safe_message or
                         "The model request failed. Check the Groq configuration or connection.")]}
         usage = response.usage_metadata or {}
         raw_usage = response.response_metadata.get("token_usage")
@@ -146,7 +190,7 @@ def build_agent(
         else:
             # Keep only final text and the fields needed for tool-call history.
             message = AIMessage(
-                content="" if calls else redact_credentials(response.text or "The model returned no answer.", api_key),
+                content="" if calls else listing or redact_credentials(response.text or "The model returned no answer.", api_key),
                 tool_calls=response.tool_calls,
                 invalid_tool_calls=[
                     {**call, "args": "{}", "error": "Invalid arguments"}

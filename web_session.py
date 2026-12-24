@@ -45,9 +45,6 @@ class GuidedModel:
                 details = json.loads(latest.text)
             except ValueError:
                 return AIMessage(content=latest.text)
-            if "transactions" in details:
-                count = len(details["transactions"])
-                return AIMessage(content=f"Found {count} Juniper Books payments. See Transactions for the full list.")
             if details.get("eligible") is True:
                 return AIMessage(content=f"Eligible. {details['remaining_refundable_cents']} cents remain refundable.")
             if "transaction" in details:
