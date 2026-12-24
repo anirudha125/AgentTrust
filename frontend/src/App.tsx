@@ -1,6 +1,7 @@
 import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, CircleAlert, Clock3, LayoutGrid, ListChecks, LoaderCircle, RotateCcw, Send, ShieldCheck, Sparkles, Wallet } from 'lucide-react'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, money, requestId, type Evaluation, type Payment, type Proposal, type Receipt, type Session, type Trajectory } from './api'
+import { AssistantMarkdown } from './AssistantMarkdown'
 import { Badge, Context, EvaluationPanel, Ledger, Panel, Review, Timeline } from './panels'
 
 const views = [
@@ -282,7 +283,10 @@ export function App() {
                 </div>}
                 {lines.map(line => <div key={line.id} className={`chat-line ${line.role}`}>
                   {line.role === 'assistant' && <span className="assistant-symbol"><Sparkles size={15} /></span>}
-                  <div><p className="chat-author">{line.role === 'user' ? 'You' : line.mode ? modeName[line.mode] : 'AgentTrust'}</p><p className="bubble">{line.text}</p></div>
+                  <div>
+                    <p className="chat-author">{line.role === 'user' ? 'You' : line.mode ? modeName[line.mode] : 'AgentTrust'}</p>
+                    {line.role === 'assistant' ? <AssistantMarkdown text={line.text} /> : <p className="bubble">{line.text}</p>}
+                  </div>
                 </div>)}
                 {busy === 'Agent is working' && <p className="working"><LoaderCircle size={15} className="animate-spin" /> Running agent workflow…</p>}
               </div>
