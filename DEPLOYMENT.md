@@ -83,15 +83,12 @@ For an emergency stop, create `disable-live` in the host usage directory. The di
 
 ### Dedicated renewal
 
-Use separate Certbot state and a dedicated twice-daily systemd timer. Replace the operator email with your ACME contact. Prepare the certificate directory before running Certbot. Verify the staging challenge with `--dry-run` first, then remove that option for issuance.
+Use the pinned ARM64-compatible Certbot container via `deploy/certbot-agenttrust-ip.sh`. Install it root-owned as `/usr/local/sbin/certbot-agenttrust-ip` alongside the reload hook. This keeps its dependencies isolated and requires no Docker socket inside Certbot. Verify the staging challenge before issuance. Set `ACME_EMAIL` for the ACME contact when available.
 
 ```sh
 sudo install -d -m 0750 -o root -g 10001 /var/lib/agenttrust-tls
-sudo /opt/agenttrust-certbot/bin/certbot certonly --standalone \
-  --config-dir /etc/agenttrust-letsencrypt --work-dir /var/lib/agenttrust-acme --logs-dir /var/log/agenttrust-acme \
-  --cert-name agenttrust-ip --ip-address 141.148.198.115 --preferred-profile shortlived \
-  --non-interactive --agree-tos --email "$ACME_EMAIL" \
-  --deploy-hook '/usr/local/sbin/renew-agenttrust-ip 141.148.198.115 /var/lib/agenttrust-tls'
+sudo --preserve-env=ACME_EMAIL /usr/local/sbin/certbot-agenttrust-ip check 141.148.198.115
+sudo --preserve-env=ACME_EMAIL /usr/local/sbin/certbot-agenttrust-ip issue 141.148.198.115
 ```
 
-The timer command is the same isolated Certbot executable and three state-directory flags with `renew --cert-name agenttrust-ip`. After the guided TLS container is running, run that renewal command with `--dry-run --run-deploy-hooks`. Certbot uses the active certificate for the dry-run hook, so this checks the renewal challenge and the reload/health path separately without installing a staging certificate. Verify the running timer, publicly served certificate identity and expiration, and continued healthy guided operation before enabling live. The hook retains the previous release for rollback. Monitor service health and the short certificate expiry.
+Use `/usr/local/sbin/certbot-agenttrust-ip renew 141.148.198.115` in a dedicated twice-daily systemd timer. The wrapper compares the renewed certificate with the installed copy and calls the host reload hook when they differ. This also retries a reload if the certificate was renewed but not installed on a prior run. After the guided TLS container is running, run `sudo /usr/local/sbin/certbot-agenttrust-ip test-reload 141.148.198.115`. It first checks renewal against staging, then reloads the active trusted certificate without installing a staging certificate. Verify the running timer, publicly served certificate identity and expiration, and continued healthy guided operation before enabling live. The hook retains the previous release for rollback. Monitor service health and the short certificate expiry.
