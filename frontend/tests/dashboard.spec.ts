@@ -7,6 +7,13 @@ const screenshotPrefix = process.env.PLAYWRIGHT_PUBLIC_URL ? 'agenttrust-deploye
 async function ready(page: Page) {
   await page.goto('/')
   await expect(firstPayment(page)).toContainText('$4.99')
+  if (process.env.PLAYWRIGHT_PUBLIC_URL) {
+    const guided = page.getByText('Guided Demo Mode', { exact: true }).first()
+    const switchMode = page.getByRole('button', { name: 'Switch to Guided Demo Mode' })
+    await expect(guided.or(switchMode)).toBeVisible()
+    if (await switchMode.isVisible()) await switchMode.click()
+    await expect(guided).toBeVisible()
+  }
 }
 
 test('production dashboard runs payment and approval workflows against FastAPI', async ({ page, browser }) => {
