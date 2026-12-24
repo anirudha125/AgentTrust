@@ -31,7 +31,12 @@ def completion(*, call=None, text="Synthetic result."):
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def provider_clock():
+    return [100_000]
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch, provider_clock):
     seen, replies = [], []
 
     def respond(request):
@@ -52,7 +57,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTTRUST_ENABLE_PAYPAL_SANDBOX", "1")
     monkeypatch.setenv("AGENTTRUST_ENABLE_SANDBOX_REFUNDS", "1")
     monkeypatch.setattr(api.httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(respond))
-    usage = UsageLedger(tmp_path / "usage.sqlite3", Limits())
+    usage = UsageLedger(tmp_path / "usage.sqlite3", Limits(), clock=lambda: provider_clock[0])
     live = api.PublicLive("local-test-key", usage, tmp_path / "disable-live")
     app = api.create_app(published_authority="demo.example", published_tls=True, public_live=live)
     with TestClient(app, base_url=URL, client=("203.0.113.12", 12345)) as client:
@@ -114,13 +119,57 @@ def test_public_live_proposal_still_requires_approval(setup):
     assert len(seen) == 1
 
 
+def test_public_live_multi_turn_context_and_refund(setup, provider_clock):
+    client, live, seen, replies = setup
+    client.post("/api/session", headers=HEADERS)
+    lookup = "Look up txn_001 and show its payment status and refunded balance."
+    follow_up = "How much remains on that payment after the earlier refund?"
+    listing = "List the synthetic payments for this merchant."
+    summary = "The payment succeeded for $24.99 with $4.99 already refunded, leaving $20.00 refundable. "
+    replies.extend([
+        completion(call=("get_transaction", {"transaction_id": "txn_001"})), completion(text=summary * 8),
+        completion(text="The remaining refundable balance is $20.00."),
+        completion(call=("list_transactions", {})), completion(text="Juniper Books has 20 synthetic payments."),
+        completion(call=("prepare_refund", {"transaction_id": "txn_001", "amount_cents": 300})),
+    ])
+    assert chat(client, lookup).json()["tool_calls"] == 1
+    assert "$20.00" in chat(client, follow_up).json()["message"]
+    assert any(message["content"] == lookup for message in seen[2]["messages"])
+
+    # Three successful model calls used the minute's request allowance.
+    assert "minute limit" in chat(client, listing).json()["message"]
+    assert len(seen) == 3
+    provider_clock[0] += 61
+    assert "20 synthetic payments" in chat(client, listing).json()["message"]
+    list_messages = seen[4]["messages"]
+    assert list_messages[0]["role"] == "system" and "Do not accept approval in chat" in list_messages[0]["content"]
+    assert [message["role"] for message in list_messages[-3:]] == ["user", "assistant", "tool"]
+    assert list_messages[-3]["content"] == listing
+    assert list_messages[-2]["tool_calls"][0]["id"] == list_messages[-1]["tool_call_id"]
+    packed = json.loads(list_messages[-1]["content"])
+    restored = [dict(zip(packed["transaction_columns"], row, strict=True)) for row in packed["transactions"]]
+    assert restored == client.get("/api/transactions").json()
+    assert not any(message["content"] == lookup for message in list_messages)
+    assert client.get("/api/trajectory").json()["latest_context"]["history_messages_omitted"] > 0
+
+    proposal = chat(client, "Prepare a $3.00 refund for the first payment we discussed.").json()["pending_proposal"]
+    assert any("Unverified working memory" in message["content"] and "txn_001" in message["content"]
+               for message in seen[-1]["messages"] if message["role"] == "user")
+    assert proposal["transaction_id"] == "txn_001" and proposal["amount_cents"] == 300
+    assert client.get("/api/transactions/txn_001").json()["refunded_cents"] == 499
+    receipt = client.post(f"/api/proposals/{proposal['proposal_id']}/approve", headers=HEADERS).json()
+    assert receipt["status"] == "EXECUTED" and receipt["refunded_cents_after"] == 799
+    assert len(seen) == 6 and client.get("/api/session").json()["remaining_live_requests"] == 2
+    assert all(len(httpx.Request("POST", URL, json=payload).content) <= live.usage.limits.input_bytes for payload in seen)
+
+
 def test_provider_429_durable_cooldown_and_explicit_fallback(setup):
     client, live, seen, replies = setup
     client.post("/api/session", headers=HEADERS)
     replies.append(httpx.Response(429, headers={"Retry-After": "120"}, text="private-upstream-data"))
     assert "rate limited" in chat(client).json()["message"]
     assert client.get("/api/session").json()["remaining_live_requests"] == 7
-    reopened = UsageLedger(live.usage.path, Limits())
+    reopened = UsageLedger(live.usage.path, Limits(), clock=live.usage.clock)
     with pytest.raises(PublicBlocked, match="rate limited"):
         reopened.reserve("new-session", "new-peer", 200)
     assert "seconds" in chat(client).json()["message"]
@@ -164,6 +213,23 @@ def test_rolling_limits_and_peer_bypass_resistance(tmp_path):
     assert usage.remaining("a", peer) == 1
 
 
+def test_input_room_tracks_live_reservations_and_rolling_token_pools(tmp_path):
+    now = [100000]
+    limits = replace(Limits(), tokens_day=7000)
+    ledger = UsageLedger(tmp_path / "usage.sqlite3", limits, clock=lambda: now[0])
+    assert ledger.available_input_bytes() == 5300
+    entry = ledger.reserve("a", "peer", 6024)
+    assert ledger.available_input_bytes() < 0
+    ledger.settle(entry, 1700)
+    assert ledger.available_input_bytes() == 3776
+    with pytest.raises(PublicBlocked, match="minute"):
+        ledger.reserve("b", "other", 4900)
+    now[0] += 61
+    assert ledger.available_input_bytes() == 4276
+    with pytest.raises(PublicBlocked, match="daily"):
+        ledger.reserve("b", "other", 5301)
+
+
 def test_transport_bounds_and_concurrency(tmp_path):
     async def run():
         usage = UsageLedger(tmp_path / "usage.sqlite3", Limits())
@@ -178,7 +244,7 @@ def test_transport_bounds_and_concurrency(tmp_path):
         url = "https://api.groq.com/openai/v1/chat/completions"
         payload = {"model": MODEL, "max_completion_tokens": 512, "stream": False}
         with pytest.raises(PublicBlocked, match="input budget"):
-            await transport.handle_async_request(httpx.Request("POST", url, json={**payload, "input": "x" * 5000}))
+            await transport.handle_async_request(httpx.Request("POST", url, json={**payload, "input": "x" * usage.limits.input_bytes}))
         with pytest.raises(PublicBlocked, match="configuration"):
             await transport.handle_async_request(httpx.Request("POST", url, json={**payload, "max_completion_tokens": 513}))
         task = asyncio.create_task(transport.handle_async_request(httpx.Request("POST", url, json=payload)))

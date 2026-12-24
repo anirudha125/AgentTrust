@@ -30,7 +30,7 @@ class Limits:
     requests_day: int = 40
     tokens_minute: int = 6500
     tokens_day: int = 100_000
-    input_bytes: int = 4600
+    input_bytes: int = 5300
     output_tokens: int = 512
     concurrency: int = 1
 
@@ -95,6 +95,21 @@ class UsageLedger:
             """, (session, peer, self.clock() - DAY)).fetchone()
         return max(0, min(self.limits.session_requests - session_count, self.limits.peer_requests - peer_count))
 
+    def available_input_bytes(self) -> int:
+        """Offer context only the space currently available for a conservative reservation."""
+        now = self.clock()
+        limits = self.limits
+        with closing(self.connect()) as db:
+            minute, day, cooldown = db.execute("""
+                SELECT COALESCE(SUM(CASE WHEN at>? THEN tokens END), 0), COALESCE(SUM(tokens), 0),
+                       (SELECT cooldown FROM settings WHERE id=1)
+                FROM usage WHERE at>?
+            """, (now - 60, now - DAY)).fetchone()
+        if cooldown > now:
+            return limits.input_bytes  # Let dispatch return the authoritative Retry-After guidance.
+        token_room = min(limits.tokens_minute - minute, limits.tokens_day - day)
+        return min(limits.input_bytes, token_room - INPUT_MARGIN - limits.output_tokens)
+
     def reserve(self, session: str, peer: str, tokens: int) -> int:
         now = self.clock()
         limits = self.limits
@@ -147,7 +162,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
             raise PublicBlocked("The public inference endpoint is unavailable.")
         body = request.content
         if len(body) > limits.input_bytes:
-            raise PublicBlocked("The live input budget was reached. Try a shorter request or reset the workspace.")
+            raise PublicBlocked("The live input budget was reached. Try a shorter request or a narrower lookup.")
         payload = json.loads(body)
         if (payload.get("model") != MODEL or payload.get("max_completion_tokens") != limits.output_tokens
                 or payload.get("stream") is not False or payload.get("n", 1) != 1):

@@ -68,6 +68,7 @@ def build_agent(
     proposal_tool: str = "prepare_refund", proposal_transaction: str | None = None,
     refund_lookup=get_refund_request, format_receipt=refund_receipt,
     model_error_message: Callable[[Exception], str | None] | None = None,
+    public_input_room: Callable[[], int] | None = None,
 ) -> CompiledStateGraph:
     tool_schemas = [
         {"type": "function", "function": {
@@ -93,13 +94,17 @@ def build_agent(
         memory = state.get("working_memory", {"references": [], "aliases": {}})
         if turn == 1 and history and isinstance(history[-1], HumanMessage):
             memory = remember(memory, history[-1].text)
-        context = build_context(system, history, memory, limits, tool_schema_bytes=tool_schema_bytes)
+        current_limits = limits.fit_public_request(public_input_room()) if public_input_room else limits
+        context = build_context(system, history, memory, current_limits, tool_schema_bytes=tool_schema_bytes)
         record(*scope, "context", context.outcome, context_messages=len(context.messages),
                history_messages_omitted=context.history_omitted, estimated_input_bytes=context.estimated_bytes)
         if not context.messages:
-            text = ("This request and its required context exceed the model input budget. Try a shorter request or "
-                    "a narrower lookup." if context.outcome == "over_budget" else
-                    "The tool message sequence could not be sent safely. Start a new conversation.")
+            if context.outcome != "over_budget":
+                text = "The tool message sequence could not be sent safely. Start a new conversation."
+            elif context.estimated_bytes <= limits.max_bytes and current_limits.max_bytes < limits.max_bytes:
+                text = "The demo's live token capacity is limited. Try again later or switch to Guided Demo Mode."
+            else:
+                text = "This request and its required context exceed the model input budget. Try a shorter request or a narrower lookup."
             return {"messages": [AIMessage(content=text)], "model_turns": state["model_turns"]}
 
         update = {"model_turns": turn, "working_memory": memory}

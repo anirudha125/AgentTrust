@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -13,6 +14,7 @@ from agent import build_agent, restore_review, run_request
 from cli import create_groq_model, finish_review
 from conversations import ConversationError, open_conversation
 from mcp_client import open_payment_server
+from model_context import ContextLimits
 from paypal_sandbox import SandboxConfig
 from refunds import HumanRefundDecision, RefundProposal, RefundRequest, get_refund_request
 from trajectory import Trajectory
@@ -115,6 +117,8 @@ class WebSession:
     async def act(
         self, mode: str, *, prompt: str | None = None, decision: HumanRefundDecision | None = None,
         public_model=None, public_key: str = "", model_error_message=None,
+        context_limits: ContextLimits | None = None,
+        public_input_room: Callable[[], int] | None = None,
     ) -> None:
         if public_model is not None:
             model, api_key, sandbox = public_model, public_key, None
@@ -127,7 +131,8 @@ class WebSession:
                 self.registered = True
                 graph = build_agent(model, session, tools, lambda _: None, checkpointer=saver,
                                     database=self.database, api_key=api_key, trace=self.trace,
-                                    model_error_message=model_error_message)
+                                    model_error_message=model_error_message, context_limits=context_limits,
+                                    public_input_room=public_input_room)
                 review = await restore_review(graph, self.database, DEMO_MERCHANT, self.thread_id)
                 self.state = (await graph.aget_state({"configurable": {"thread_id": self.thread_id}})).values
                 if review and (review.status != "PENDING" or (decision and decision.proposal == review.proposal)):

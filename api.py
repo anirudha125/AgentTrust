@@ -30,6 +30,7 @@ from api_schemas import (ChatReply, ChatRequest, EmptyRequest, ErrorResponse, Ev
 from conversations import ConversationError
 from cli import create_groq_model
 from evaluate import metrics
+from model_context import ContextLimits
 from refund_policy import STANDARD_REVIEW
 from public_usage import MeteredTransport, UsageLedger, inference_error
 from refunds import HumanRefundDecision, RefundRequest
@@ -179,6 +180,7 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
                published_tls: bool = False, public_live: PublicLive | None = None) -> FastAPI:
     if public_live and (not published_authority or not published_tls or mode != "guided"):
         raise ValueError("Public live inference requires the synthetic HTTPS entry point.")
+    public_context = ContextLimits.for_public(public_live.usage.limits.input_bytes) if public_live else None
     authorities = {f"{host}:{PORT}" for host in HOSTS}
     origins = tuple(f"http://{host}" for host in sorted(authorities)) + tuple(map(session_origin, extra_origins))
     if published_authority:
@@ -317,7 +319,8 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
                     model = create_groq_model(public_live.api_key, public_client=client,
                                               output_tokens=public_live.usage.limits.output_tokens)
                     await item.workspace.act(mode, **action, public_model=model, public_key=public_live.api_key,
-                                             model_error_message=inference_error)
+                                             model_error_message=inference_error, context_limits=public_context,
+                                             public_input_room=public_live.usage.available_input_bytes)
             else:
                 # Decisions and reconciliation never require a provider call.
                 await item.workspace.act(mode, **action)

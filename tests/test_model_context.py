@@ -62,6 +62,25 @@ def test_tool_batches_are_kept_whole_even_when_older_history_would_fit_partially
     assert orphan.outcome == "invalid_sequence" and orphan.messages == []
 
 
+def test_public_context_packs_lists_without_changing_checkpointed_tool_messages():
+    rows = [{"transaction_id": f"txn_{index:03}", "amount_cents": index, "currency": "USD"} for index in range(20)]
+    result = ToolMessage(content=json.dumps({"transactions": rows}), tool_call_id="list")
+    other = ToolMessage(content="Another complete result", tool_call_id="other")
+    history = [HumanMessage("List and look up"), AIMessage(content="", tool_calls=[
+        tool_call("list_transactions", {}, "list"), tool_call("get_transaction", {}, "other"),
+    ]), result, other]
+    public = build_context(SYSTEM, history, EMPTY_MEMORY, ContextLimits.for_public(5300), tool_schema_bytes=1)
+    assert public.messages[:3] == [SYSTEM, *history[:2]] and public.messages[-1] == other
+    assert public.messages[-2].tool_call_id == result.tool_call_id
+    payload = json.loads(public.messages[-2].content)
+    assert [dict(zip(payload["transaction_columns"], row, strict=True)) for row in payload["transactions"]] == rows
+    assert len(public.messages[-2].content) < len(result.content)
+    assert json.loads(history[-2].content) == {"transactions": rows}
+
+    private = build_context(SYSTEM, history, EMPTY_MEMORY, ContextLimits(), tool_schema_bytes=1)
+    assert private.messages == [SYSTEM, *history]
+
+
 def test_working_memory_has_fixed_capacity_and_only_explicit_aliases():
     memory = EMPTY_MEMORY
     for index in range(1, 13):
