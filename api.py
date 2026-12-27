@@ -26,7 +26,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from api_schemas import (ChatReply, ChatRequest, EmptyRequest, ErrorResponse, EvaluationReport, Health,
-                         Payment, Proposal, Receipt, SessionInfo, TrajectoryResponse)
+                         Payment, Proposal, Receipt, SessionInfo, SessionModeRequest, TrajectoryResponse)
 from conversations import ConversationError
 from cli import create_groq_model
 from evaluate import metrics
@@ -353,24 +353,46 @@ def create_app(*, mode: Literal["guided", "live"] = "guided", session_seconds: f
     async def session_status(item: ActiveSession) -> SessionInfo:
         return session_info(item)
 
-    @app.post("/api/session/guided")
-    async def use_guided(item: ActiveSession, _body: EmptyRequest | None = None) -> SessionInfo:
-        item.guided = True
-        return session_info(item)
-
-    @app.post("/api/session/reset")
-    async def reset(request: Request, response: Response, item: ActiveSession,
-                    _body: EmptyRequest | None = None) -> SessionInfo:
+    def replace_session(request: Request, response: Response, item: BrowserSession, *, guided: bool) -> SessionInfo:
         old_key = request.cookies[COOKIE]
         del sessions[old_key]
         try:
             replacement = new_session(item.peer)
-            replacement[1].guided = item.guided
+            replacement[1].guided = guided
         except Exception:
             sessions[old_key] = item
             raise
         item.workspace.close()
         return with_cookie(*replacement, response)
+
+    @app.post("/api/session/guided")
+    async def use_guided(request: Request, response: Response, item: ActiveSession,
+                         _body: EmptyRequest | None = None) -> SessionInfo:
+        if mode != "guided":
+            raise error(409, "mode_unavailable", "Mode switching is unavailable in local live mode.")
+        if item.guided or not public_live:
+            return session_info(item)
+        return replace_session(request, response, item, guided=True)
+
+    @app.post("/api/session/mode")
+    async def switch_mode(body: SessionModeRequest, request: Request, response: Response,
+                          item: ActiveSession) -> SessionInfo:
+        if mode != "guided":
+            raise error(409, "mode_unavailable", "Mode switching is unavailable in local live mode.")
+        if body.mode == "public_live":
+            if not public_live:
+                raise error(409, "live_unavailable", "Live AI Mode is unavailable on this server.")
+            if not public_live.enabled():
+                raise error(409, "live_paused", "Live AI Mode is currently paused. Guided Demo Mode remains available.")
+        active_mode = "public_live" if live_for(item) else mode
+        if body.mode == active_mode:
+            return session_info(item)
+        return replace_session(request, response, item, guided=(body.mode == "guided"))
+
+    @app.post("/api/session/reset")
+    async def reset(request: Request, response: Response, item: ActiveSession,
+                    _body: EmptyRequest | None = None) -> SessionInfo:
+        return replace_session(request, response, item, guided=item.guided)
 
     @app.get("/api/transactions")
     async def transactions(item: ActiveSession) -> list[Payment]:

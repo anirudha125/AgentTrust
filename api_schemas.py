@@ -9,6 +9,10 @@ class EmptyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class SessionModeRequest(EmptyRequest):
+    mode: Literal["guided", "public_live"]
+
+
 class ChatRequest(EmptyRequest):
     model_config = ConfigDict(str_strip_whitespace=True)
 

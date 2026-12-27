@@ -38,7 +38,13 @@ code { font-size: .92em; }
 .sidebar-mode h2 { font-size: 12px; font-weight: 700; }
 .sidebar-mode p { color: #b9c6da; font-size: 11px; line-height: 1.55; margin-top: 5px; }
 .workspace { min-width: 0; }
-.topbar { min-height: 64px; padding: 12px clamp(20px, 3vw, 44px); display: flex; justify-content: space-between; align-items: center; gap: 12px; background: #fff; border-bottom: 1px solid var(--line); }
+.topbar { min-height: 64px; padding: 12px clamp(20px, 3vw, 44px); display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; background: #fff; border-bottom: 1px solid var(--line); }
+.topbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; max-width: 100%; }
+.mode-switch { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 3px; border: 1px solid #dce5ef; border-radius: 10px; background: #f4f7fb; max-width: 100%; }
+.mode-option { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 4px 10px; border-radius: 7px; border: 1px solid transparent; background: transparent; color: #435770; font-size: 12px; font-weight: 650; white-space: nowrap; }
+.mode-option:hover:not(:disabled):not(.mode-option-active) { background: #eaf1ff; color: var(--ink); }
+.mode-option-active { background: #ffffff; color: #17614c; border-color: #cde3db; box-shadow: 0 1px 2px #142b5012; }
+.mode-tag { padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 700; background: #edf1f7; color: #53647a; }
 .breadcrumb { display: flex; align-items: center; gap: 11px; min-width: 0; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .breadcrumb strong { color: var(--ink); }
 .crumb-separator { color: #90a0b4; }
@@ -79,6 +85,9 @@ code { font-size: .92em; }
 .badge-red { color: #973c41; background: #fcebed; }
 .badge-blue { color: #2c54a0; background: #eaf1ff; }
 .status-dot { width: 6px; height: 6px; border-radius: 100%; background: #29996c; }
+.status-dot.guided { background: #2858b5; }
+.status-dot.paused { background: #c57b18; }
+.status-dot.off { background: #9aa8ba; }
 .text-link, .back-link { display: inline-flex; align-items: center; gap: 6px; color: var(--blue); font-size: 12px; font-weight: 674; white-space: nowrap; }
 .text-link:hover, .back-link:hover { text-decoration: underline; }
 .back-link { margin-top: 17px; }

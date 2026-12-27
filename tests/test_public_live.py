@@ -1,6 +1,8 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 from dataclasses import replace
+from threading import Event
 from uuid import uuid4
 
 import httpx
@@ -8,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import api
+import web_session
 from public_guided import live_settings
 from public_usage import MODEL, Limits, MeteredTransport, PublicBlocked, UsageLedger
 
@@ -103,6 +106,127 @@ def test_live_lookup_counts_both_provider_dispatches_and_reset_keeps_allowance(s
     client.cookies.clear()
     assert client.post("/api/session", headers={**HEADERS, "X-Forwarded-For": "198.51.100.1"}).json()["remaining_live_requests"] == 6
     assert "local-test-key" not in client.get("/api/trajectory").text
+
+
+def test_mode_switching_rotates_session_invalidates_old_cookie_and_preserves_quota(setup, provider_clock):
+    client, live, seen, replies = setup
+    created = client.post("/api/session", headers=HEADERS)
+    assert created.status_code == 201 and created.json()["mode"] == "public_live"
+    live_cookie = client.cookies.get(api.COOKIE)
+
+    # Spend 2 live provider dispatches and prepare a pending proposal in the live session.
+    replies.extend([completion(call=("get_transaction", {"transaction_id": "txn_001"})), completion()])
+    assert chat(client, "Look up txn_001").status_code == 200
+    assert len(seen) == 2 and client.get("/api/session").json()["remaining_live_requests"] == 6
+
+    replies.append(completion(call=("prepare_refund", {"transaction_id": "txn_001", "amount_cents": 300})))
+    proposal_id = chat(client, "Prepare $3 refund").json()["pending_proposal"]["proposal_id"]
+    assert client.get("/api/proposals/pending").json()["proposal_id"] == proposal_id
+    assert client.get("/api/session").json()["remaining_live_requests"] == 5
+
+    # Clicking the already active mode is a no-op (keeps cookie and pending proposal).
+    same = client.post("/api/session/mode", headers=HEADERS, json={"mode": "public_live"})
+    assert same.status_code == 200 and same.json()["mode"] == "public_live"
+    assert client.cookies.get(api.COOKIE) == live_cookie
+    assert client.get("/api/proposals/pending").json()["proposal_id"] == proposal_id
+
+    # Switch Live AI -> Guided Demo: new cookie, old session invalidated, quota preserved.
+    switched_guided = client.post("/api/session/mode", headers=HEADERS, json={"mode": "guided"})
+    assert switched_guided.status_code == 200 and switched_guided.json()["mode"] == "guided"
+    assert switched_guided.json()["remaining_live_requests"] == 5
+    guided_cookie = client.cookies.get(api.COOKIE)
+    assert guided_cookie != live_cookie
+    assert client.get("/api/proposals/pending").json() is None
+    assert client.get("/api/trajectory").json()["events"] == []
+    assert client.post(f"/api/proposals/{proposal_id}/approve", headers=HEADERS).status_code == 404
+
+    # Guided Demo works even when Groq upstream is failing.
+    replies.append(httpx.Response(500, text="upstream down"))
+    guided_reply = chat(client, "Look up txn_001", mode="guided")
+    assert guided_reply.status_code == 200 and guided_reply.json()["tool_calls"] == 1
+    assert len(seen) == 3  # No new Groq call in guided mode.
+    replies.clear()
+
+    # Refresh (POST /api/session) and Reset (POST /api/session/reset) preserve Guided Demo Mode.
+    assert client.post("/api/session", headers=HEADERS).json()["mode"] == "guided"
+    assert client.post("/api/session/reset", headers=HEADERS).json()["mode"] == "guided"
+    assert client.get("/api/session").json()["remaining_live_requests"] == 5
+    guided_after_reset = client.cookies.get(api.COOKIE)
+
+    # Old live cookie cannot execute any actions after switching.
+    client.cookies.clear()
+    client.cookies.set(api.COOKIE, live_cookie, domain="demo.example", path="/api")
+    assert client.get("/api/session").status_code == 404
+    assert client.post(f"/api/proposals/{proposal_id}/approve", headers=HEADERS).status_code == 404
+
+    # Restore current guided cookie and switch Guided Demo -> Live AI.
+    client.cookies.clear()
+    client.cookies.set(api.COOKIE, guided_after_reset, domain="demo.example", path="/api")
+    switched_live = client.post("/api/session/mode", headers=HEADERS, json={"mode": "public_live"})
+    assert switched_live.status_code == 200 and switched_live.json()["mode"] == "public_live"
+    assert switched_live.json()["remaining_live_requests"] == 5
+    assert client.cookies.get(api.COOKIE) != guided_after_reset
+
+    # Old guided cookie is invalidated after switching back to Live AI.
+    live_cookie_2 = client.cookies.get(api.COOKIE)
+    client.cookies.clear()
+    client.cookies.set(api.COOKIE, guided_after_reset, domain="demo.example", path="/api")
+    assert client.get("/api/transactions").status_code == 404
+
+    # Exhaust remaining 5 live requests and verify repeated mode switching cannot reset quota.
+    client.cookies.clear()
+    client.cookies.set(api.COOKIE, live_cookie_2, domain="demo.example", path="/api")
+    for idx in range(5):
+        if idx % 3 == 0:
+            provider_clock[0] += 61
+        replies.append(completion())
+        assert chat(client, f"Check {idx}").status_code == 200
+    assert client.get("/api/session").json()["remaining_live_requests"] == 0
+    assert client.post("/api/session/mode", headers=HEADERS, json={"mode": "guided"}).json()["remaining_live_requests"] == 0
+    back = client.post("/api/session/mode", headers=HEADERS, json={"mode": "public_live"})
+    assert back.json()["mode"] == "public_live" and back.json()["remaining_live_requests"] == 0
+    provider_clock[0] += 61
+    blocked = chat(client, "Try after quota exhausted")
+    assert blocked.status_code == 200 and "allowance is exhausted" in blocked.json()["message"]
+    assert len(seen) == 8
+
+    # Emergency stop blocks switching back to Live AI Mode without invalidating the guided session.
+    assert client.post("/api/session/mode", headers=HEADERS, json={"mode": "guided"}).json()["mode"] == "guided"
+    live.stop_file.touch()
+    paused = client.post("/api/session/mode", headers=HEADERS, json={"mode": "public_live"})
+    assert paused.status_code == 409 and paused.json()["error"]["code"] == "live_paused"
+    assert client.get("/api/session").json()["mode"] == "guided"
+    assert client.get("/api/session").json()["live_paused"] is True
+    assert chat(client, "Look up txn_001", mode="guided").status_code == 200
+
+
+def test_mode_switch_validation_and_concurrency(setup, monkeypatch):
+    client, _, _, _ = setup
+    client.post("/api/session", headers=HEADERS)
+    assert client.post("/api/session/mode", headers=HEADERS, json={"mode": "live"}).status_code == 422
+    assert client.post("/api/session/mode", headers=HEADERS, json={"mode": "guided", "extra": 1}).status_code == 422
+
+    entered, release = Event(), Event()
+    original = web_session.WebSession.act
+
+    async def delay(self, mode, **action):
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 10)
+        await original(self, mode, **action)
+
+    monkeypatch.setattr(web_session.WebSession, "act", delay)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        running = executor.submit(client.post, "/api/chat", headers=HEADERS, json={
+            "request_id": str(uuid4()), "message": "Hello", "expected_mode": "public_live",
+        })
+        try:
+            assert entered.wait(10)
+            busy = client.post("/api/session/mode", headers=HEADERS, json={"mode": "guided"})
+            assert busy.status_code == 409 and busy.json()["error"]["code"] == "session_busy"
+        finally:
+            release.set()
+        assert running.result(timeout=20).status_code == 200
+    assert client.post("/api/session/mode", headers=HEADERS, json={"mode": "guided"}).json()["mode"] == "guided"
 
 
 def test_public_live_proposal_still_requires_approval(setup):

@@ -2,7 +2,7 @@ import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, CircleAlert, Clock3,
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, money, requestId, type Evaluation, type Payment, type Proposal, type Receipt, type Session, type Trajectory } from './api'
 import { AssistantMarkdown } from './AssistantMarkdown'
-import { Badge, Context, EvaluationPanel, Ledger, Panel, Review, Timeline } from './panels'
+import { Context, EvaluationPanel, Ledger, Panel, Review, Timeline } from './panels'
 
 const views = [
   { id: 'workspace', title: 'Workspace', icon: LayoutGrid },
@@ -108,7 +108,7 @@ export function App() {
         setSession(null)
         setExpired(true)
         setNotice('This workspace expired. Start a new session to continue.')
-      } else if (error instanceof ApiError && error.code === 'mode_changed') {
+      } else if (error instanceof ApiError && ['mode_changed', 'live_paused', 'live_unavailable'].includes(error.code)) {
         try { setSession(await api.sessionStatus()) } catch { /* The notice offers a manual refresh. */ }
         setNotice(error.message)
       } else {
@@ -193,11 +193,15 @@ export function App() {
     })
   }
 
-  function switchToGuided() {
-    void run('Switching mode', async () => {
-      setSession(await api.useGuided())
-      retry.current = null
-      setNotice('Switched to Guided Demo Mode. Choose an example query for a scripted response.')
+  function switchMode(targetMode: 'guided' | 'public_live') {
+    if (!session || action.current || busy) return
+    if (targetMode === session.mode) return
+    if (targetMode === 'public_live' && (!session.guided_fallback_available || session.live_paused)) return
+    void run(targetMode === 'guided' ? 'Switching to Guided Demo Mode' : 'Switching to Live AI Mode', async () => {
+      setSession(await api.setMode(targetMode))
+      setExpired(false)
+      clearWorkspace()
+      await sync()
     })
   }
 
@@ -207,7 +211,8 @@ export function App() {
   }
 
   const receipt = receipts.find(row => row.proposal_id === selectedReceipt) ?? receipts[0] ?? null
-  const mode = session ? modeName[session.mode] : 'Connecting'
+  const isLive = Boolean(session && session.mode !== 'guided')
+  const canUsePublicLive = Boolean(session?.guided_fallback_available && !session?.live_paused)
   const scope = session?.merchant ?? 'Merchant workspace'
   const canChat = Boolean(session && !pending && !busy &&
     (session.mode !== 'public_live' || session.remaining_live_requests !== 0))
@@ -223,16 +228,44 @@ export function App() {
       </nav>
       <div className="sidebar-mode">
         <span className="mode-icon"><ShieldCheck size={19} /></span>
-        <h2>{session && session.mode !== 'guided' ? 'Live Groq workspace' : 'Guided workspace'}</h2>
-        <p>{session && session.mode !== 'guided' ? 'Live model with synthetic payments.' : 'Scripted model and synthetic payments, powered by the real execution harness.'}</p>
+        <h2>{isLive ? 'Live Groq workspace' : 'Guided workspace'}</h2>
+        <p>{isLive ? 'Live Groq model with synthetic payments.' : 'Scripted example model with synthetic payments—no external LLM calls.'}</p>
       </div>
     </aside>
 
     <div className="workspace">
       <header className="topbar">
         <div className="breadcrumb"><span>{scope}</span><span className="crumb-separator">/</span><strong>{heading}</strong></div>
-        <div className="flex items-center gap-3">
-          <Badge tone="green"><span className="status-dot" />{mode}</Badge>
+        <div className="topbar-actions">
+          <div className="mode-switch" role="group" aria-label="Session mode">
+            <button
+              type="button"
+              className={`mode-option${isLive ? ' mode-option-active' : ''}`}
+              aria-pressed={isLive}
+              disabled={!session || !!busy || (!isLive && !canUsePublicLive)}
+              title={!session ? 'Connecting…'
+                : session.live_paused ? 'Live AI Mode is paused by the server'
+                  : (!isLive && !session.guided_fallback_available) ? 'Live AI Mode is unavailable in this environment'
+                    : 'Switch to Groq-backed Live AI Mode'}
+              onClick={() => switchMode('public_live')}
+            >
+              <span className={`status-dot${session?.live_paused ? ' paused' : !isLive && !canUsePublicLive ? ' off' : ''}`} />
+              <span>{session?.mode === 'live' ? 'Local Live AI Mode' : 'Live AI Mode'}</span>
+              {session?.live_paused && <span className="mode-tag">Paused</span>}
+              {!isLive && session && !session.live_paused && !session.guided_fallback_available && <span className="mode-tag">Unavailable</span>}
+            </button>
+            <button
+              type="button"
+              className={`mode-option${session?.mode === 'guided' ? ' mode-option-active' : ''}`}
+              aria-pressed={session?.mode === 'guided'}
+              disabled={!session || !!busy || session.mode === 'live'}
+              title={session?.mode === 'live' ? 'Local live workspace' : 'Switch to scripted Guided Demo Mode'}
+              onClick={() => switchMode('guided')}
+            >
+              <span className={`status-dot${session?.mode === 'guided' ? ' guided' : ' off'}`} />
+              <span>Guided Demo Mode</span>
+            </button>
+          </div>
           <button type="button" className="reset-button" disabled={!session || !!busy} onClick={reset}><RotateCcw size={16} /><span>Reset session</span></button>
         </div>
       </header>
@@ -250,13 +283,16 @@ export function App() {
         </div>
         {session?.mode === 'guided' && <p className="mobile-mode-note">Scripted model · synthetic payments · real execution harness</p>}
         <p className="mb-2 text-sm">Use synthetic examples only. Do not submit real payment details or personal information.</p>
-        {session?.live_paused && <p role="status">Live inference is paused. This workspace uses scripted examples.</p>}
-        {session?.mode === 'public_live' && <div className="mb-3 flex flex-wrap items-center gap-3">
-          <p role="status">Remaining live provider requests: {session.remaining_live_requests ?? 'Unavailable'}</p>
-          {session.guided_fallback_available && <button type="button" className="secondary-button" onClick={switchToGuided} disabled={!!busy}>
-            Switch to Guided Demo Mode
-          </button>}
-        </div>}
+        {busy.startsWith('Switching') && <p className="working mb-2" role="status"><LoaderCircle size={15} className="animate-spin" /> {busy}…</p>}
+        {session?.live_paused && <p className="mb-2 text-sm" role="status">Live inference is paused. This workspace uses scripted examples.</p>}
+        {session?.mode === 'public_live' && <p className="mb-3 text-sm" role="status">
+          Live AI Mode (Groq <code>openai/gpt-oss-20b</code>) · Remaining live provider requests: <strong>{session.remaining_live_requests ?? 'Unavailable'}</strong>
+        </p>}
+        {session?.mode === 'guided' && <p className="mb-3 text-sm text-[#53647a]" role="status">
+          Guided Demo Mode uses scripted example queries and makes no external LLM requests.
+          {canUsePublicLive && session.remaining_live_requests != null &&
+            <> Remaining Live AI requests: <strong>{session.remaining_live_requests}</strong>.</>}
+        </p>}
 
         {notice && <div className="notice" role="alert"><CircleAlert size={19} /><span>{notice}</span>
           <button className="secondary-button" onClick={refresh} disabled={!!busy}>{expired ? 'Start new session' : 'Refresh workspace'}</button></div>}

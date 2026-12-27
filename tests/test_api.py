@@ -53,6 +53,9 @@ def test_isolation_payment_lookup_and_reset(client):
     assert len(transactions) == 20 and {row["merchant"] for row in transactions} == {"Juniper Books"}
     assert client.get("/api/transactions/txn_001").json()["refunded_cents"] == 499
     assert client.get("/api/transactions/txn_004").json() == client.get("/api/transactions/unknown").json()
+    assert client.post("/api/session/mode", headers=ACTION, json={"mode": "guided"}).json()["mode"] == "guided"
+    unavailable = client.post("/api/session/mode", headers=ACTION, json={"mode": "public_live"})
+    assert unavailable.status_code == 409 and unavailable.json()["error"]["code"] == "live_unavailable"
 
     proposal = prepare(client)
     assert client.get("/api/proposals/pending").json()["proposal_id"] == proposal

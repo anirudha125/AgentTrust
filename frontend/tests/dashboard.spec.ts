@@ -8,11 +8,12 @@ async function ready(page: Page) {
   await page.goto('/')
   await expect(firstPayment(page)).toContainText('$4.99')
   if (process.env.PLAYWRIGHT_PUBLIC_URL) {
-    const guided = page.getByText('Guided Demo Mode', { exact: true }).first()
-    const switchMode = page.getByRole('button', { name: 'Switch to Guided Demo Mode' })
-    await expect(guided.or(switchMode)).toBeVisible()
-    if (await switchMode.isVisible()) await switchMode.click()
+    const guided = page.getByRole('button', { name: /Guided Demo Mode/i })
     await expect(guided).toBeVisible()
+    if ((await guided.getAttribute('aria-pressed')) !== 'true') {
+      await guided.click()
+    }
+    await expect(guided).toHaveAttribute('aria-pressed', 'true')
   }
 }
 
@@ -98,9 +99,11 @@ test('Vite proxy keeps session cookies and backend action header working', async
 
 test('a conflicting request can be retried and a missing session can be recreated', async ({ page, context }) => {
   await ready(page)
-  await page.route('**/api/chat', route => route.fulfill({ status: 409, json: {
-    error: { code: 'session_busy', message: 'Wait for the current action to finish.' },
-  } }), { times: 1 })
+  await page.route('**/api/chat', route => route.fulfill({
+    status: 409, json: {
+      error: { code: 'session_busy', message: 'Wait for the current action to finish.' },
+    }
+  }), { times: 1 })
   await page.getByRole('button', { name: 'Look up a payment', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('Wait for the current action to finish.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
@@ -112,27 +115,103 @@ test('a conflicting request can be retried and a missing session can be recreate
   await expect(firstPayment(page)).toContainText('$4.99')
 })
 
-test('public live allowance and explicit guided fallback are labelled', async ({ page }) => {
+test('public live mode switching, reload persistence, reset, failure recovery, and pause state', async ({ page }) => {
   test.skip(Boolean(process.env.PLAYWRIGHT_PUBLIC_URL), 'Mocked mode UI check runs locally.')
-  let guided = false
+  let activeMode: 'public_live' | 'guided' = 'public_live'
+  let livePaused = false
+  let modeSwitchRequests = 0
+  let failNextSwitch = false
+  let delaySwitch = false
   const decorate = async (route: import('@playwright/test').Route) => {
     const response = await route.fetch()
     const body = await response.json()
     await route.fulfill({ response, json: {
-      ...body, mode: guided ? 'guided' : 'public_live', remaining_live_requests: 1,
-      guided_fallback_available: true, live_paused: false,
+      ...body, mode: livePaused ? 'guided' : activeMode, remaining_live_requests: 5,
+      guided_fallback_available: true, live_paused: livePaused,
     } })
   }
   await page.route('**/api/session', decorate)
-  await page.route('**/api/session/guided', async route => {
-    guided = true
-    await decorate(route)
+  await page.route('**/api/session/reset', decorate)
+  await page.route('**/api/session/mode', async route => {
+    modeSwitchRequests += 1
+    if (delaySwitch) await new Promise(resolve => setTimeout(resolve, 250))
+    if (failNextSwitch) {
+      failNextSwitch = false
+      await route.fulfill({ status: 409, json: { error: { code: 'live_paused', message: 'Live AI Mode is currently paused.' } } })
+      return
+    }
+    const body = route.request().postDataJSON() as { mode: 'public_live' | 'guided' }
+    activeMode = body.mode
+    await route.fulfill({ status: 200, json: {
+      mode: activeMode, merchant: 'Juniper Books', expires_in_seconds: 1800,
+      examples: ['List my payments', 'Look up txn_001'], remaining_live_requests: 5,
+      guided_fallback_available: true, live_paused: false,
+    } })
   })
+  await page.route('**/api/chat', async route => {
+    const body = route.request().postDataJSON() as { expected_mode?: string; message: string }
+    if (body.expected_mode === 'public_live') {
+      await route.fulfill({ json: {
+        message: `Live answer for: ${body.message}`, mode: 'public_live',
+        run_id: '104d7a4a-27a1-4a22-8a60-21b174c5f520', model_turns: 1, tool_calls: 0, pending_proposal: null,
+      } })
+      return
+    }
+    await route.continue()
+  })
+
   await ready(page)
-  await expect(page.getByText('Live AI Mode', { exact: true })).toBeVisible()
-  await expect(page.getByText('Remaining live provider requests: 1')).toBeVisible()
-  await expect(page.getByText(/Do not submit real payment details/)).toBeVisible()
-  await page.getByRole('button', { name: 'Switch to Guided Demo Mode' }).click()
-  await expect(page.getByText('Guided Demo Mode', { exact: true })).toBeVisible()
-  await expect(page.getByRole('alert')).toContainText('scripted response')
+  const liveBtn = page.getByRole('button', { name: /Live AI Mode/i })
+  const guidedBtn = page.getByRole('button', { name: /Guided Demo Mode/i })
+  await expect(liveBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(guidedBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByText(/Remaining live provider requests:/)).toContainText('5')
+
+  // Clicking the already active mode does nothing.
+  await liveBtn.click()
+  expect(modeSwitchRequests).toBe(0)
+
+  // Send a live message, then switch Live AI -> Guided Demo and verify old state is cleared.
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Live check')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  const conversation = page.getByRole('log', { name: 'Agent conversation' })
+  await expect(conversation).toContainText('Live answer for: Live check')
+
+  delaySwitch = true
+  await guidedBtn.click()
+  await expect(page.getByText('Switching to Guided Demo Mode…', { exact: true })).toBeVisible()
+  await expect(guidedBtn).toBeDisabled()
+  await expect(liveBtn).toBeDisabled()
+  expect(modeSwitchRequests).toBe(1)
+  delaySwitch = false
+  await expect(guidedBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(liveBtn).toHaveAttribute('aria-pressed', 'false')
+  await expect(conversation).not.toContainText('Live answer for: Live check')
+  await expect(page.getByText(/Guided Demo Mode uses scripted example queries/)).toContainText('Remaining Live AI requests: 5')
+
+  // Reload and Reset preserve Guided Demo Mode.
+  await page.reload()
+  await expect(guidedBtn).toHaveAttribute('aria-pressed', 'true')
+  await page.getByRole('button', { name: 'Reset session', exact: true }).click()
+  await expect(guidedBtn).toHaveAttribute('aria-pressed', 'true')
+
+  // Run a guided lookup, then fail a switch to Live AI and verify mode + chat remain recoverable.
+  await page.getByRole('button', { name: 'Look up a payment', exact: true }).click()
+  await expect(conversation).toContainText('txn_001 · succeeded · 2499 cents USD.')
+  failNextSwitch = true
+  livePaused = true
+  await liveBtn.click()
+  await expect(page.getByRole('alert')).toContainText('Live AI Mode is currently paused.')
+  await expect(guidedBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(liveBtn).toBeDisabled()
+  await expect(liveBtn).toContainText('Paused')
+  await expect(conversation).toContainText('txn_001 · succeeded · 2499 cents USD.')
+
+  // Clear pause and switch Guided Demo -> Live AI successfully.
+  livePaused = false
+  await page.getByRole('button', { name: 'Refresh workspace' }).click()
+  await expect(liveBtn).toBeEnabled()
+  await liveBtn.click()
+  await expect(liveBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(conversation).not.toContainText('txn_001 · succeeded · 2499 cents USD.')
 })

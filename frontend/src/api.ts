@@ -118,6 +118,7 @@ export const api = {
   session: () => request<Session>('/session', 'POST'),
   sessionStatus: () => request<Session>('/session'),
   useGuided: () => request<Session>('/session/guided', 'POST'),
+  setMode: (mode: 'guided' | 'public_live') => request<Session>('/session/mode', 'POST', { mode }),
   reset: () => request<Session>('/session/reset', 'POST'),
   payments: () => request<Payment[]>('/transactions'),
   pending: () => request<Proposal | null>('/proposals/pending'),
